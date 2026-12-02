@@ -1,0 +1,267 @@
+diff --git a/components/common/color.h b/components/common/color.h
+index 2532133..671e888 100644
+--- a/components/common/color.h
++++ b/components/common/color.h
+@@ -8,10 +8,8 @@ enum {
+     kColor_Black = 0x000000,
+     kColor_MenuPanel = 0x191410,
+     kColor_MenuBorder = 0x635045,
+-    kColor_MenuFocus = 0x372420,
+     kColor_MenuTitle = 0xFDECD0,
+     kColor_MenuText = 0xFDECD0,
+     kColor_MenuMuted = 0xB9A99B,
+     kColor_MenuAccent = 0xEB8174,
+-    kColor_MenuSignal = 0xFE5447,
+ };
+diff --git a/components/menu_mgr/menu_mgr.c b/components/menu_mgr/menu_mgr.c
+index 42c88ca..e6f1e4f 100644
+--- a/components/menu_mgr/menu_mgr.c
++++ b/components/menu_mgr/menu_mgr.c
+@@ -128,26 +128,27 @@ static lv_obj_t* label(lv_obj_t* parent, lv_style_t* style, const char* text, in
+     return result;
+ }
+ 
+-static void draw_link(lv_obj_t* parent, unsigned index, uint8_t selected, const char* title,
+-                     lv_color_t accent)
++static void draw_link(lv_obj_t* parent, unsigned index, uint8_t selected, const char* title)
+ {
+     const int y = kLinkY + index * kLinkStride;
+     lv_obj_t* row = plain(parent);
+     lv_obj_set_pos(row, kLinkX, y);
+     lv_obj_set_size(row, kLinkWidth, kLinkHeight);
+-    if (selected == index)
++    const bool focused = selected == index;
++    if (focused)
+     {
+-        lv_obj_set_style_bg_color(row, lv_color_hex(kColor_MenuFocus), 0);
++        lv_obj_set_style_bg_color(row, lv_color_hex(kColor_MenuAccent), 0);
+         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+         lv_obj_t* tick = plain(row);
+         lv_obj_set_pos(tick, 0, 0);
+         lv_obj_set_size(tick, 2, kLinkHeight);
+-        lv_obj_set_style_bg_color(tick, lv_color_hex(kColor_MenuSignal), 0);
++        lv_obj_set_style_bg_color(tick, lv_color_hex(kColor_MenuText), 0);
+         lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
+     }
+-    label(row, OSD_GetStyleTextWhite_L(), title, 8, 1);
++    lv_obj_t* name = label(row, OSD_GetStyleTextWhite_L(), title, 8, 1);
++    if (focused) lv_obj_set_style_text_color(name, lv_color_hex(kColor_MenuPanel), 0);
+     lv_obj_t* arrow = label(row, OSD_GetStyleTextWhite(), ">", 118, 4);
+-    lv_obj_set_style_text_color(arrow, selected == index ? accent : lv_color_hex(kColor_MenuMuted), 0);
++    lv_obj_set_style_text_color(arrow, lv_color_hex(focused ? kColor_MenuPanel : kColor_MenuMuted), 0);
+ }
+ 
+ static const char* page_title(void)
+@@ -190,7 +191,6 @@ static const char* left_hint(void)
+ 
+ static void create_shell(lv_obj_t* screen)
+ {
+-    const lv_color_t accent = lv_color_hex(kColor_MenuAccent);
+     ctx.panel = plain(screen);
+     lv_obj_set_pos(ctx.panel, kPanelX, kPanelY);
+     lv_obj_set_size(ctx.panel, kPanelWidth, kPanelHeight);
+@@ -221,14 +221,14 @@ static void create_shell(lv_obj_t* screen)
+     {
+         for (unsigned i = 0; i < ARRAY_SIZE(HomeLinks); ++i)
+         {
+-            draw_link(ctx.panel, i, ctx.home_row, HomeLinks[i].title, accent);
++            draw_link(ctx.panel, i, ctx.home_row, HomeLinks[i].title);
+         }
+     }
+     else if (ctx.page == kPage_Display)
+     {
+         for (unsigned i = 0; i < ARRAY_SIZE(DisplayLinks); ++i)
+         {
+-            draw_link(ctx.panel, i, ctx.display_row, DisplayLinks[i].title, accent);
++            draw_link(ctx.panel, i, ctx.display_row, DisplayLinks[i].title);
+         }
+     }
+     else if (ctx.page == kPage_Controls)
+@@ -239,7 +239,7 @@ static void create_shell(lv_obj_t* screen)
+         SYS_DLIST_FOR_EACH_NODE(&list->WidgetList, node)
+         {
+             const TabItem_t* item = (const TabItem_t*)node;
+-            draw_link(ctx.panel, i++, ctx.controls_row, item->Widget.Name, accent);
++            draw_link(ctx.panel, i++, ctx.controls_row, item->Widget.Name);
+         }
+     }
+     else if (ctx.tab == kTabID_Controls)
+diff --git a/components/osd/palette/style.c b/components/osd/palette/style.c
+index 8c9c9ac..820e060 100644
+--- a/components/osd/palette/style.c
++++ b/components/osd/palette/style.c
+@@ -1,6 +1,7 @@
+ #include "style.h"
+ #include "palette.h"
+ 
++#include "color.h"
+ #include "esp_log.h"
+ #include "osd_shared.h"
+ #include "tab_shared.h"
+@@ -27,11 +28,9 @@ enum {
+     kClrPrvW_px       = 5,
+     kClrPrvH_px       = 5,
+ 
+-    // Current palette arrow indicator
+-    kNdctrNumPts     = 3,
+-    kNdctrW_px       = 3,
+-    kNdctrH_px       = 6,
+-    kNdctrBorderW_px = 2,  // Needs to be 2 for LVGL to render triangle properly
++    kFocusRailWidth_px = 2,
++    kSavedOffsetX_px   = 3,
++    kSavedSize_px      = 3,
+ 
+     kStyle_Clr3 = 48,
+     kStyle_Clr2 = 32,
+@@ -71,7 +70,7 @@ typedef struct PaletteCtl {
+ static const char* TAG = "PaletteCtl";
+ static PaletteCtl_t _Ctx;
+ 
+-static void SaveToSettings(const StyleID_t ID );
++static bool SaveToSettings(StyleID_t ID);
+ static void StyleOnEventDrawCb(lv_event_t * e);
+ 
+ OSD_Result_t Style_Draw(void* arg)
+@@ -173,8 +172,6 @@ void Style_Update(const StyleID_t NewID)
+ 
+ OSD_Result_t Style_OnButton(const Button_t Button, const ButtonState_t State, void *arg)
+ {
+-    (void)arg;
+-
+     if (!_Ctx.GBCMode)
+     {
+         switch (Button)
+@@ -182,8 +179,12 @@ OSD_Result_t Style_OnButton(const Button_t Button, const ButtonState_t State, vo
+             case kButton_A:
+                 if (State == kButtonState_Pressed)
+                 {
+-                    _Ctx.SavedStyleID = _Ctx.CurrStyleID;
+-                    SaveToSettings(_Ctx.SavedStyleID);
++                    if (SaveToSettings(_Ctx.CurrStyleID))
++                    {
++                        _Ctx.SavedStyleID = _Ctx.CurrStyleID;
++                        const TabCollection_t* list = arg;
++                        if (list && list->pSelectedObj) lv_obj_invalidate(list->pSelectedObj);
++                    }
+                 }
+                 break;
+             case kButton_Down:
+@@ -321,7 +322,7 @@ void Style_Initialize(void)
+     _Ctx.Initialized = true;
+ }
+ 
+-static void SaveToSettings(const StyleID_t ID)
++static bool SaveToSettings(StyleID_t ID)
+ {
+     OSD_Result_t eResult;
+ 
+@@ -329,6 +330,7 @@ static void SaveToSettings(const StyleID_t ID)
+     {
+         ESP_LOGE(TAG, "Palette style save failed: %d", eResult);
+     }
++    return eResult == kOSD_Result_Ok;
+ }
+ 
+ static void StyleOnEventDrawCb(lv_event_t * e)
+@@ -345,6 +347,22 @@ static void StyleOnEventDrawCb(lv_event_t * e)
+ 
+         if ((unsigned)ID < kNumPalettes)
+         {
++            const bool focused = ID == _Ctx.CurrStyleID;
++            if (focused)
++            {
++                // Draw behind the swatch and saved marker. The table background is transparent.
++                lv_draw_rect_dsc_t focus;
++                lv_draw_rect_dsc_init(&focus);
++                focus.bg_color = lv_color_hex(kColor_MenuAccent);
++                focus.border_side = LV_BORDER_SIDE_LEFT;
++                focus.border_width = kFocusRailWidth_px;
++                focus.border_color = lv_color_hex(kColor_MenuText);
++                lv_area_t area = *pDsc->draw_area;
++                --area.x2;  // Leave a gap between columns.
++                lv_draw_rect(pDsc->draw_ctx, &focus, &area);
++                pDsc->label_dsc->color = lv_color_hex(kColor_MenuPanel);
++            }
++
+             lv_draw_rect_dsc_t rect_dsc;
+             lv_draw_rect_dsc_init(&rect_dsc);
+             rect_dsc.bg_color = lv_color_hex(PaletteStyleColors[ID]);
+@@ -357,35 +375,15 @@ static void StyleOnEventDrawCb(lv_event_t * e)
+             sw_area.y2 = sw_area.y1 + kClrPrvH_px;
+             lv_draw_rect(pDsc->draw_ctx, &rect_dsc, &sw_area);
+ 
+-            // Saved palette indicator
++            // The saved marker stays put when the player previews another palette.
+             if (ID == _Ctx.SavedStyleID)
+             {
+-                rect_dsc.bg_opa = LV_OPA_0;
+-                rect_dsc.border_width = 1;
+-                rect_dsc.border_color = lv_color_black();
+-
+-                sw_area.x1 = sw_area.x1 + 1;
+-                sw_area.y1 = sw_area.y1 + 1;
+-                sw_area.x2 = sw_area.x2 - 1;
+-                sw_area.y2 = sw_area.y2 - 1;
+-                lv_draw_rect(pDsc->draw_ctx, &rect_dsc, &sw_area);
+-            }
+-
+-            // Current palette indicator
+-            if (ID == _Ctx.CurrStyleID)
+-            {
+-                lv_draw_rect_dsc_t triangle_dsc;
+-                lv_draw_rect_dsc_init(&triangle_dsc);
+-                triangle_dsc.border_color = lv_color_white();
+-                triangle_dsc.border_width = kNdctrBorderW_px;
+-
+-                lv_point_t points[kNdctrNumPts] = {
+-                    {pDsc->draw_area->x1, pDsc->draw_area->y1},                           // Top-left corner
+-                    {pDsc->draw_area->x1, pDsc->draw_area->y1 + kNdctrH_px},              // Bottom-left corner
+-                    {pDsc->draw_area->x1 + kNdctrW_px, pDsc->draw_area->y1 + kNdctrW_px}  // Middle point
+-                };
+-
+-                lv_draw_triangle(pDsc->draw_ctx, &triangle_dsc, points);
++                const lv_coord_t x = pDsc->draw_area->x1 + kSavedOffsetX_px;
++                const lv_coord_t y = pDsc->draw_area->y1 +
++                                     (lv_area_get_height(pDsc->draw_area) - kSavedSize_px) / 2;
++                const lv_area_t marker = {x, y, x + kSavedSize_px - 1, y + kSavedSize_px - 1};
++                rect_dsc.bg_color = lv_color_hex(focused ? kColor_MenuPanel : kColor_MenuText);
++                lv_draw_rect(pDsc->draw_ctx, &rect_dsc, &marker);
+             }
+         }
+     }
+diff --git a/components/tab/tab_list/tab_list.c b/components/tab/tab_list/tab_list.c
+index 69c8eb4..22bc19a 100644
+--- a/components/tab/tab_list/tab_list.c
++++ b/components/tab/tab_list/tab_list.c
+@@ -31,7 +31,7 @@ enum {
+ 
+     kDividerWidth_px = 1,
+ 
+-    kRectBoundWidth_px = 1,
++    kFocusRailWidth_px = 2,
+ 
+     kRectSelectedXOffset_px = 3,
+     kRectSelectedYOffset_px = 2,
+@@ -108,6 +108,7 @@ OSD_Result_t TabList_Draw(void* arg)
+             if (pList->pCurrent == pItem)
+             {
+                 lv_obj_add_style(pItem->DataObj, OSD_GetStyleTextWhite(), 0);
++                lv_obj_set_style_text_color(pItem->DataObj, lv_color_hex(kColor_MenuPanel), 0);
+ 
+                 if (pList->pSelectedObj == NULL)
+                 {
+@@ -121,10 +122,10 @@ OSD_Result_t TabList_Draw(void* arg)
+ 
+                     lv_obj_set_size(pList->pSelectedObj, kRectSelectedW_px, kRectSelectedH_px);
+                     lv_obj_set_pos(pList->pSelectedObj, TextOrigin.x - kRectSelectedXOffset_px, TextOrigin.y - kRectSelectedYOffset_px);
+-                    lv_obj_set_style_border_color(pList->pSelectedObj, AccentColor, 0);
+-                    lv_obj_set_style_border_width(pList->pSelectedObj, kRectBoundWidth_px, 0);
+-                    lv_obj_set_style_radius(pList->pSelectedObj, 3, 0);
+-                    lv_obj_set_style_bg_color(pList->pSelectedObj, lv_color_hex(kColor_MenuFocus), 0);
++                    lv_obj_set_style_border_color(pList->pSelectedObj, lv_color_hex(kColor_MenuText), 0);
++                    lv_obj_set_style_border_width(pList->pSelectedObj, kFocusRailWidth_px, 0);
++                    lv_obj_set_style_border_side(pList->pSelectedObj, LV_BORDER_SIDE_LEFT, 0);
++                    lv_obj_set_style_bg_color(pList->pSelectedObj, AccentColor, 0);
+                     lv_obj_set_style_bg_opa(pList->pSelectedObj, LV_OPA_COVER, 0);
+                 }
+             }

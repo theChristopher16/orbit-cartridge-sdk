@@ -1,0 +1,465 @@
+diff --git a/components/common/color.h b/components/common/color.h
+index fcf810a..1c86c0e 100644
+--- a/components/common/color.h
++++ b/components/common/color.h
+@@ -6,4 +6,10 @@ enum {
+     kColor_White = 0xFFFFFF,
+     kColor_Grey  = 0x666666,
+     kColor_Black = 0x000000,
++    kColor_MenuPanel = 0x15263D,
++    kColor_MenuBorder = 0x405B78,
++    kColor_MenuFocus = 0x294D74,
++    kColor_MenuTitle = 0xFFE4A6,
++    kColor_MenuText = 0xF9F1E0,
++    kColor_MenuMuted = 0xBCCADB,
+ };
+diff --git a/components/common/osd_shared.c b/components/common/osd_shared.c
+index 17ff257..8ea3f83 100644
+--- a/components/common/osd_shared.c
++++ b/components/common/osd_shared.c
+@@ -18,16 +18,16 @@ OSD_Result_t OSD_Common_Init(void)
+     lv_style_init(&_StyleTextBlack);
+     lv_style_init(&_StyleTextWhite_L);
+ 
+-    lv_style_set_text_color(&_StyleTextWhite, lv_color_hex(kColor_White));
++    lv_style_set_text_color(&_StyleTextWhite, lv_color_hex(kColor_MenuText));
+     lv_style_set_text_font(&_StyleTextWhite, &fingfai);
+ 
+-    lv_style_set_text_color(&_StyleTextGrey,lv_color_hex(kColor_Grey));
++    lv_style_set_text_color(&_StyleTextGrey, lv_color_hex(kColor_MenuMuted));
+     lv_style_set_text_font(&_StyleTextGrey, &fingfai);
+ 
+     lv_style_set_text_color(&_StyleTextBlack,lv_color_hex(kColor_Black));
+     lv_style_set_text_font(&_StyleTextBlack, &fingfai);
+ 
+-    lv_style_set_text_color(&_StyleTextWhite_L, lv_color_hex(kColor_White));
++    lv_style_set_text_color(&_StyleTextWhite_L, lv_color_hex(kColor_MenuText));
+     lv_style_set_text_font(&_StyleTextWhite_L, &jf_dot_k14);
+ 
+     return kOSD_Result_Ok;
+diff --git a/components/menu_mgr/menu_mgr.c b/components/menu_mgr/menu_mgr.c
+index 398d05e..87b8eee 100644
+--- a/components/menu_mgr/menu_mgr.c
++++ b/components/menu_mgr/menu_mgr.c
+@@ -1,5 +1,6 @@
+ #include "menu_mgr.h"
+ 
++#include "color.h"
+ #include "osd_shared.h"
+ #include "lvgl.h"
+ #include "esp_log.h"
+@@ -9,15 +10,41 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++LV_IMG_DECLARE(menu_controls);
++
+ typedef struct MenuMgrCtx
+ {
+     TabID_t eCurTab;
+     MenuTab_t* pMenus[kNumTabIDs];
++    lv_obj_t* pPanel;
+ } MenuMgrCtx_t;
+ 
+-const lv_point_t _MenuOrigin_px = {
+-    .x = 8,
+-    .y = 7,
++static const struct {
++    TabID_t id;
++    const char* label;
++} _Categories[] = {
++    {kTabID_Status, "STATUS"},
++    {kTabID_Display, "SCREEN"},
++    {kTabID_Controls, "INPUT"},
++    {kTabID_Palette, "COLORS"},
++    {kTabID_System, "SYSTEM"},
++};
++
++enum {
++    kPanelX = 8,
++    kPanelY = 7,
++    kPanelWidth = 144,
++    kPanelHeight = 106,
++    kTabWidth = 26,
++    kTabStride = 27,
++    kTabX = 4,
++    kTabY = 15,
++    kTabHeight = 12,
++    kHeaderRuleY = 29,
++    kControlsGuideX = 27,
++    kControlsGuideY = 42,
++    kControlsGuideWidth = 40,
++    kControlsGuideHeight = 64,
+ };
+ 
+ static MenuMgrCtx_t _Ctx;
+@@ -58,12 +85,12 @@ OSD_Result_t MenuMgr_AddTab(TabID_t eID, MenuTab_t *const pTab)
+         return kOSD_Result_Err_InvalidTabID;
+     }
+ 
+-    if ((pTab == NULL) || (pTab->pImageDesc == NULL))
++    if (pTab == NULL)
+     {
+         return kOSD_Result_Err_NullDataPtr;
+     }
+ 
+-    if ((_Ctx.pMenus[eID] != NULL) || (pTab->pImgObj != NULL))
++    if (_Ctx.pMenus[eID] != NULL)
+     {
+         return kOSD_Result_Err_MenuTabAlreadyInit;
+     }
+@@ -73,6 +100,81 @@ OSD_Result_t MenuMgr_AddTab(TabID_t eID, MenuTab_t *const pTab)
+     return kOSD_Result_Ok;
+ }
+ 
++static lv_obj_t* MenuMgr_CreatePanel(lv_obj_t* pScreen, TabID_t current, lv_color_t accent)
++{
++    lv_obj_t* pPanel = lv_obj_create(pScreen);
++    lv_obj_remove_style_all(pPanel);
++    lv_obj_clear_flag(pPanel, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_set_pos(pPanel, kPanelX, kPanelY);
++    lv_obj_set_size(pPanel, kPanelWidth, kPanelHeight);
++    lv_obj_set_style_bg_color(pPanel, lv_color_hex(kColor_MenuPanel), 0);
++    lv_obj_set_style_bg_opa(pPanel, LV_OPA_COVER, 0);
++    lv_obj_set_style_border_color(pPanel, lv_color_hex(kColor_MenuBorder), 0);
++    lv_obj_set_style_border_width(pPanel, 1, 0);
++    lv_obj_set_style_radius(pPanel, 4, 0);
++
++    lv_obj_t* pTitle = lv_label_create(pPanel);
++    lv_obj_add_style(pTitle, OSD_GetStyleTextWhite(), 0);
++    lv_obj_set_style_text_color(pTitle, lv_color_hex(kColor_MenuTitle), 0);
++    lv_label_set_text_static(pTitle, "CHROMAWHEATIE");
++    lv_obj_set_pos(pTitle, 7, 4);
++
++    lv_obj_t* pRule = lv_obj_create(pPanel);
++    lv_obj_remove_style_all(pRule);
++    lv_obj_clear_flag(pRule, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_set_pos(pRule, kTabX, kHeaderRuleY);
++    lv_obj_set_size(pRule, kPanelWidth - 2 * (kTabX + 1), 1);
++    lv_obj_set_style_bg_color(pRule, lv_color_hex(kColor_MenuBorder), 0);
++    lv_obj_set_style_bg_opa(pRule, LV_OPA_COVER, 0);
++
++    if (current == kTabID_Controls)
++    {
++        // Keep the controller artwork at its stock coordinates, where the
++        // D-pad and hotkey widgets draw their per-button highlights.
++        lv_obj_t* pGuide = lv_obj_create(pPanel);
++        lv_obj_remove_style_all(pGuide);
++        lv_obj_clear_flag(pGuide, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_set_pos(pGuide, kControlsGuideX - kPanelX - 1, kControlsGuideY - kPanelY - 1);
++        lv_obj_set_size(pGuide, kControlsGuideWidth, kControlsGuideHeight);
++
++        lv_obj_t* pController = lv_img_create(pGuide);
++        lv_img_set_src(pController, &menu_controls);
++        lv_obj_set_pos(pController, kPanelX - kControlsGuideX, kPanelY - kControlsGuideY);
++    }
++
++    // Game Boy palettes and GBC color temperature share one visible category.
++    const TabID_t selected = (current == kTabID_ColorTemp) ? kTabID_Palette : current;
++    for (size_t i = 0; i < ARRAY_SIZE(_Categories); ++i)
++    {
++        const lv_coord_t x = kTabX + (lv_coord_t)i * kTabStride;
++        const bool isSelected = _Categories[i].id == selected;
++
++        if (isSelected)
++        {
++            lv_obj_t* pFocus = lv_obj_create(pPanel);
++            lv_obj_remove_style_all(pFocus);
++            lv_obj_clear_flag(pFocus, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++            lv_obj_set_pos(pFocus, x, kTabY);
++            lv_obj_set_size(pFocus, kTabWidth, kTabHeight);
++            lv_obj_set_style_radius(pFocus, 3, 0);
++            lv_obj_set_style_border_color(pFocus, accent, 0);
++            lv_obj_set_style_border_width(pFocus, 1, 0);
++            lv_obj_set_style_bg_color(pFocus, lv_color_hex(kColor_MenuFocus), 0);
++            lv_obj_set_style_bg_opa(pFocus, LV_OPA_COVER, 0);
++        }
++
++        lv_obj_t* pLabel = lv_label_create(pPanel);
++        lv_obj_add_style(pLabel, isSelected ? OSD_GetStyleTextWhite() : OSD_GetStyleTextGrey(), 0);
++        lv_obj_set_width(pLabel, kTabWidth);
++        lv_obj_set_style_text_align(pLabel, LV_TEXT_ALIGN_CENTER, 0);
++        lv_label_set_long_mode(pLabel, LV_LABEL_LONG_CLIP);
++        lv_label_set_text_static(pLabel, _Categories[i].label);
++        lv_obj_set_pos(pLabel, x, kTabY + 2);
++    }
++
++    return pPanel;
++}
++
+ static OSD_Result_t MenuMgr_Draw(void* arg)
+ {
+     if (arg == NULL)
+@@ -90,19 +192,16 @@ static OSD_Result_t MenuMgr_Draw(void* arg)
+     }
+ 
+     MenuTab_t *const pTab = _Ctx.pMenus[eID];
+-    if ((pTab == NULL) || (pTab->pImageDesc == NULL))
++    if (pTab == NULL)
+     {
+         return kOSD_Result_Err_NullDataPtr;
+     }
+ 
+-    if (pTab->pImgObj == NULL)
++    if (_Ctx.pPanel == NULL)
+     {
+-        pTab->pImgObj = lv_img_create(pScreen);
+-        lv_obj_align(pTab->pImgObj , LV_ALIGN_TOP_LEFT, _MenuOrigin_px.x, _MenuOrigin_px.y);
++        _Ctx.pPanel = MenuMgr_CreatePanel(pScreen, eID, pTab->Accent);
+     }
+ 
+-    lv_img_set_src(pTab->pImgObj, pTab->pImageDesc);
+-
+     if (pTab->Widget.fnDraw != NULL)
+     {
+         Tab_DrawCtx_t Ctx = { pTab->Menu, pScreen, pTab->Accent };
+@@ -255,10 +354,10 @@ static OSD_Result_t MenuMgr_OnTransition(void *arg)
+         }
+     }
+ 
+-    if (pTab->pImgObj != NULL)
++    if (_Ctx.pPanel != NULL)
+     {
+-        lv_obj_del(pTab->pImgObj);
+-        pTab->pImgObj = NULL;
++        lv_obj_del(_Ctx.pPanel);
++        _Ctx.pPanel = NULL;
+     }
+ 
+     return eResult;
+diff --git a/components/menu_mgr/menu_mgr.h b/components/menu_mgr/menu_mgr.h
+index 4f7b610..69a8730 100644
+--- a/components/menu_mgr/menu_mgr.h
++++ b/components/menu_mgr/menu_mgr.h
+@@ -26,12 +26,6 @@ typedef struct MenuTab {
+     // The accent color of a menu defined as RGB565, specified by the user.
+     lv_color_t Accent;
+ 
+-    // A pointer to the image object drawn to the screen. User must not modify this!
+-    lv_obj_t* pImgObj;
+-
+-    // A pointer to the image descriptor typically generated by the image converter tool.
+-    lv_img_dsc_t const *const pImageDesc;
+-
+     // A pointer to a the contents of the menu.
+     union {
+         TabCollection_t* Menu;
+diff --git a/components/osd/osd_default.c b/components/osd/osd_default.c
+index 52557c0..3fee6f9 100644
+--- a/components/osd/osd_default.c
++++ b/components/osd/osd_default.c
+@@ -28,13 +28,6 @@
+ 
+ static const char *TAG = "OSDDef";
+ 
+-LV_IMG_DECLARE(menu_status);
+-LV_IMG_DECLARE(menu_display);
+-LV_IMG_DECLARE(menu_controls);
+-LV_IMG_DECLARE(menu_palette);
+-LV_IMG_DECLARE(menu_palette_gbc);
+-LV_IMG_DECLARE(menu_system);
+-
+ static void CreateMenuStatus(lv_obj_t *const pScreen);
+ static void CreateMenuDisplay(lv_obj_t *const pScreen);
+ static void CreateMenuControls(lv_obj_t *const pScreen);
+@@ -96,10 +89,9 @@ static void CreateMenuStatus(lv_obj_t *const pScreen)
+             .fnOnButton = Tab_OnButton,
+             .fnOnTransition =  TabList_OnTransition,
+         },
+-        .pImageDesc = &menu_status,
+         .Menu = &StatusList
+     };
+-    Tab_Status.Accent = lv_color_make(0xFF, 0, 0);
++    Tab_Status.Accent = lv_color_hex(0xF3CB76);
+ 
+     if ((eResult = MenuMgr_AddTab(kTabID_Status, &Tab_Status)) != kOSD_Result_Ok)
+     {
+@@ -154,10 +146,9 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+             .fnOnButton = Tab_OnButton,
+             .fnOnTransition =  TabList_OnTransition,
+         },
+-        .pImageDesc = &menu_display,
+         .Menu = &DisplayList,
+     };
+-    Tab_Display.Accent = lv_color_make(0xFF, 0xFF, 0);
++    Tab_Display.Accent = lv_color_hex(0x82C7FF);
+ 
+     if ((eResult = MenuMgr_AddTab(kTabID_Display, &Tab_Display)) != kOSD_Result_Ok)
+     {
+@@ -183,7 +174,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+     #ifdef ENABLE_COLOR_CORRECTION
+     static TabItem_t ColorCorrection_LCD = {
+         .Widget = {
+-            .Name = "LCD COLOR CORR.",
++            .Name = "LCD COLOR",
+             .fnDraw = ColorCorrectLCD_Draw,
+             .fnOnButton = ColorCorrectLCD_OnButton,
+             .fnOnTransition = ColorCorrectLCD_OnTransition,
+@@ -257,9 +248,8 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+             .fnOnTransition =  TabDot_OnTransition,
+         },
+         .Menu = &ControlsList,
+-        .pImageDesc = &menu_controls,
+     };
+-    Tab_Controls.Accent = lv_color_make(0, 0xCC, 0xFF);
++    Tab_Controls.Accent = lv_color_hex(0x65DBC9);
+ 
+     OSD_Result_t eResult;
+ 
+@@ -280,7 +270,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t HotKeysBrightness = {
+         .Widget = {
+-            .Name = "HK: BRIGHTNESS",
++            .Name = "BRIGHTNESS KEY",
+             .fnDraw = HotKeys_DrawBrightness,
+             .fnOnTransition = HotKeys_OnTransition,
+         },
+@@ -294,7 +284,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t HotKeysColorTemp = {
+         .Widget = {
+-            .Name = "HK: PAL/COLOR TEMP",
++            .Name = "PALETTE KEY",
+             .fnDraw = HotKeys_DrawColorTemp,
+             .fnOnTransition = HotKeys_OnTransition,
+         },
+@@ -308,7 +298,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t HotKeysResetEmu = {
+         .Widget = {
+-            .Name = "HK: RESET EMU",
++            .Name = "RESET KEY",
+             .fnDraw = HotKeys_DrawResetEmulation,
+             .fnOnTransition = HotKeys_OnTransition,
+         },
+@@ -339,7 +329,6 @@ static void CreateMenuPalette(lv_obj_t *const pScreen)
+             .fnOnButton = Tab_OnButton,
+             .fnOnTransition =  TabList_OnTransition,  // TabTable has same object lifetime behavior as TabList
+         },
+-        .pImageDesc = &menu_palette,
+         .Menu = &PaletteListGB,
+         .fnIsActive = IsPaletteTabActive,
+     };
+@@ -348,7 +337,7 @@ static void CreateMenuPalette(lv_obj_t *const pScreen)
+ 
+     sys_dlist_init(&PaletteListGB.WidgetList);
+ 
+-    Tab_Palette.Accent = lv_color_make(0x92, 0x4E, 0xD7);  // Unused in actual selection
++    Tab_Palette.Accent = lv_color_hex(0xD5BBFB);
+ 
+     const char *PaletteStyleNames[kNumPalettes] = {
+         [kPalette_Default]   = "DEFAULT",
+@@ -404,7 +393,6 @@ static void CreateMenuColorTemp(lv_obj_t *const pScreen)
+             .fnOnButton = Tab_OnButton,
+             .fnOnTransition = TabList_OnTransition,
+         },
+-        .pImageDesc = &menu_palette_gbc,
+         .Menu = &ColorTempList,
+         .fnIsActive = IsColorTempTabActive,
+     };
+@@ -413,7 +401,7 @@ static void CreateMenuColorTemp(lv_obj_t *const pScreen)
+ 
+     sys_dlist_init(&ColorTempList.WidgetList);
+ 
+-    Tab_ColorTemp.Accent = lv_color_make(0x92, 0x4E, 0xD7);
++    Tab_ColorTemp.Accent = lv_color_hex(0xD5BBFB);
+ 
+     ColorTempItem = (TabItem_t){
+         .Widget = {
+@@ -462,10 +450,9 @@ static void CreateMenuSystem(lv_obj_t *const pScreen)
+             .fnOnButton = Tab_OnButton,
+             .fnOnTransition = TabList_OnTransition,
+         },
+-        .pImageDesc = &menu_system,
+         .Menu = &SystemList,
+     };
+-    Tab_System.Accent = lv_color_make(0xFF, 0x33, 0x99);
++    Tab_System.Accent = lv_color_hex(0xFFB384);
+ 
+     static TabItem_t Firmware = {
+         .Widget = {
+diff --git a/components/tab/tab_dots/tab_dots.c b/components/tab/tab_dots/tab_dots.c
+index f178de6..9040c46 100644
+--- a/components/tab/tab_dots/tab_dots.c
++++ b/components/tab/tab_dots/tab_dots.c
+@@ -91,14 +91,11 @@ OSD_Result_t TabDot_Draw(void* arg)
+ 
+             lv_obj_align(pItem->DataObj, LV_ALIGN_TOP_LEFT, DotPos.x, DotPos.y);
+ 
+-            if (pList->pCurrent == pItem)
+-            {
+-                lv_img_set_src(pItem->DataObj, &img_dot_white);
+-            }
+-            else
+-            {
+-                lv_img_set_src(pItem->DataObj, &img_dot_grey);
+-            }
++            const bool isSelected = pList->pCurrent == pItem;
++            lv_img_set_src(pItem->DataObj, isSelected ? &img_dot_white : &img_dot_grey);
++            lv_obj_set_style_img_recolor(pItem->DataObj,
++                lv_color_hex(isSelected ? kColor_MenuTitle : kColor_MenuMuted), 0);
++            lv_obj_set_style_img_recolor_opa(pItem->DataObj, LV_OPA_COVER, 0);
+ 
+             i++;
+         }
+diff --git a/components/tab/tab_list/tab_list.c b/components/tab/tab_list/tab_list.c
+index aab58df..69c8eb4 100644
+--- a/components/tab/tab_list/tab_list.c
++++ b/components/tab/tab_list/tab_list.c
+@@ -11,10 +11,6 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
+-enum {
+-    kColorDivider = 0x666666,
+-};
+-
+ // All pixels relative to the top-level corner
+ enum {
+     kMenuOriginX_px = 7,
+@@ -97,7 +93,7 @@ OSD_Result_t TabList_Draw(void* arg)
+             {
+                 pList->pDividerObj = lv_line_create(pScreen);
+                 lv_obj_set_style_line_width(pList->pDividerObj, kDividerWidth_px, LV_PART_MAIN);
+-                lv_obj_set_style_line_color(pList->pDividerObj, lv_color_hex(kColorDivider), LV_PART_MAIN);
++                lv_obj_set_style_line_color(pList->pDividerObj, lv_color_hex(kColor_MenuBorder), LV_PART_MAIN);
+             }
+ 
+             const lv_point_t TextOrigin = {
+@@ -109,8 +105,6 @@ OSD_Result_t TabList_Draw(void* arg)
+             lv_obj_remove_style_all(pItem->DataObj);
+             lv_obj_align(pItem->DataObj, LV_ALIGN_TOP_LEFT, TextOrigin.x, TextOrigin.y);
+             lv_label_set_text_static(pItem->DataObj, pItem->Widget.Name);
+-            lv_obj_move_foreground(pItem->DataObj);
+-
+             if (pList->pCurrent == pItem)
+             {
+                 lv_obj_add_style(pItem->DataObj, OSD_GetStyleTextWhite(), 0);
+@@ -121,6 +115,7 @@ OSD_Result_t TabList_Draw(void* arg)
+ 
+                     // Disable the default scroll bar
+                     lv_obj_remove_style_all(pList->pSelectedObj);
++                    lv_obj_clear_flag(pList->pSelectedObj, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+ 
+                     const lv_color_t AccentColor = (((Tab_DrawCtx_t*)arg)->AccentColor);
+ 
+@@ -128,7 +123,9 @@ OSD_Result_t TabList_Draw(void* arg)
+                     lv_obj_set_pos(pList->pSelectedObj, TextOrigin.x - kRectSelectedXOffset_px, TextOrigin.y - kRectSelectedYOffset_px);
+                     lv_obj_set_style_border_color(pList->pSelectedObj, AccentColor, 0);
+                     lv_obj_set_style_border_width(pList->pSelectedObj, kRectBoundWidth_px, 0);
+-                    lv_obj_set_style_bg_opa(pList->pSelectedObj, LV_OPA_0, 0);
++                    lv_obj_set_style_radius(pList->pSelectedObj, 3, 0);
++                    lv_obj_set_style_bg_color(pList->pSelectedObj, lv_color_hex(kColor_MenuFocus), 0);
++                    lv_obj_set_style_bg_opa(pList->pSelectedObj, LV_OPA_COVER, 0);
+                 }
+             }
+             else
+@@ -136,6 +133,7 @@ OSD_Result_t TabList_Draw(void* arg)
+                 lv_obj_add_style(pItem->DataObj, OSD_GetStyleTextGrey(), 0);
+             }
+ 
++            lv_obj_move_foreground(pItem->DataObj);
+             i++;
+         }
+     }

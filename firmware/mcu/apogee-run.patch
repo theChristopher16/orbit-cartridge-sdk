@@ -1,0 +1,433 @@
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -19,3 +19,5 @@
+ target_sources(${COMPONENT_LIB} PRIVATE "render_lab.c" "render_lab_scene.c")
+ target_sources(${COMPONENT_LIB} PRIVATE "cart_demo.c" "terrace.c" "terrace_wire.c")
+ set_source_files_properties(terrace.c PROPERTIES COMPILE_OPTIONS "-O2")
++target_sources(${COMPONENT_LIB} PRIVATE "apogee.c")
++set_source_files_properties(apogee.c PROPERTIES COMPILE_OPTIONS "-O2")
+--- a/main/render_lab.h
++++ b/main/render_lab.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "terrace.h"
++#include "apogee.h"
+ 
+ #include "esp_err.h"
+ #include "lvgl.h"
+@@ -15,9 +16,16 @@
+ 
+ /* True while the cartridge session needs the renderer and native menu link awake. */
+ bool render_lab_cartridge_active(void);
+-bool render_lab_request_terrace(const LtLevel *level, uint32_t transfer_ms);
+-uint8_t render_lab_terrace_reply(uint8_t op);
+-void render_lab_terrace_disconnect(void);
++typedef struct {
++    bool race;
++    union {
++        LtLevel terrace;
++        ApCourse course;
++    };
++} OrbitGame;
++bool render_lab_request_game(const OrbitGame *game, uint32_t transfer_ms);
++uint8_t render_lab_game_reply(uint8_t op);
++void render_lab_game_disconnect(void);
+ 
+ /* Called only on the LVGL task. Returns true while the lab owns the display. */
+ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+--- a/main/render_lab.c
++++ b/main/render_lab.c
+@@ -25,7 +25,7 @@
+     kPreviousFlushTimeoutUs = 250000,
+     kTransferTimeoutUs = 100000,
+     kCartButtonReleaseMs = 150,
+-    kTerraceButtonReleaseTimeoutUs = 1500000,
++    kGameButtonReleaseTimeoutUs = 1500000,
+     kMenuPulseTimeoutUs = 600000,
+     kMenuStableUs = 60000,
+ };
+@@ -54,6 +54,7 @@
+     kConsoleSource,
+     kCartridgeSource,
+     kTerraceSource,
++    kApogeeSource,
+ } LabSource;
+ 
+ typedef struct {
+@@ -96,10 +97,11 @@
+ static LabPhase phase;
+ static bool stop_requested;
+ static LabRequest pending_request;
+-static LtLevel pending_terrace;
+-static uint32_t terrace_generation, pending_terrace_generation;
+-static uint8_t terrace_save[LT_SAVE_BYTES];
+-static bool terrace_has_save;
++_Static_assert((unsigned)AP_SAVE_BYTES == (unsigned)LT_SAVE_BYTES, "Games must share the cartridge journal format");
++static OrbitGame pending_game;
++static uint32_t game_generation, pending_game_generation;
++static uint8_t game_save[LT_SAVE_BYTES];
++static bool game_has_save;
+ static LabStats last_run;
+ static bool transfer_active;
+ static int64_t transfer_done_us;
+@@ -116,22 +118,22 @@
+ 
+ static bool wait_until(int64_t target_us)
+ {
+-    const int64_t remaining_us = target_us - esp_timer_get_time();
+-    if (remaining_us <= 0) {
+-        return true;
+-    }
+-
+     (void)xSemaphoreTake(pace_signal, 0);
+-    if (esp_timer_start_once(pace_timer, remaining_us) != ESP_OK) {
+-        return false;
+-    }
++    for (;;) {
++        const int64_t remaining_us = target_us - esp_timer_get_time();
++        if (remaining_us <= 0) break;
+ 
+-    do {
+-        if (xSemaphoreTake(pace_signal, pdMS_TO_TICKS(100)) != pdTRUE) {
+-            (void)esp_timer_stop(pace_timer);
+-            return false;
++        if (!esp_timer_is_active(pace_timer)) {
++            const esp_err_t result = esp_timer_start_once(pace_timer, remaining_us);
++            if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) return false;
+         }
+-    } while (esp_timer_get_time() < target_us);
++
++        // The callback is a wake-up hint. A stale or delayed signal must
++        // never replace the monotonic clock as the source of frame timing.
++        const TickType_t wait_ticks = pdMS_TO_TICKS((remaining_us + 999) / 1000) + 1;
++        (void)xSemaphoreTake(pace_signal, wait_ticks);
++    }
++    if (esp_timer_is_active(pace_timer)) (void)esp_timer_stop(pace_timer);
+     return true;
+ }
+ 
+@@ -226,9 +228,9 @@
+     return kMenuOpenTimeout;
+ }
+ 
+-static void wait_for_terrace_button_release(void)
++static void wait_for_game_button_release(void)
+ {
+-    const int64_t deadline_us = esp_timer_get_time() + kTerraceButtonReleaseTimeoutUs;
++    const int64_t deadline_us = esp_timer_get_time() + kGameButtonReleaseTimeoutUs;
+     int64_t idle_since_us = -1;
+     while (OSD_IsVisible() && esp_timer_get_time() < deadline_us) {
+         const int64_t now_us = esp_timer_get_time();
+@@ -243,11 +245,11 @@
+     }
+ }
+ 
+-static bool close_terrace_menu(void)
++static bool close_game_menu(void)
+ {
+     // The FPGA discards a Menu gesture if any gameplay button is held during it.
+     for (unsigned attempt = 0; attempt < 2; ++attempt) {
+-        wait_for_terrace_button_release();
++        wait_for_game_button_release();
+         if ((!OSD_IsVisible() || FPGA_Tx_RequestMenuPulse()) && wait_for_menu(false)) return true;
+     }
+     return wait_for_menu(false);
+@@ -273,16 +275,18 @@
+     const int64_t start_us = esp_timer_get_time();
+     stats->start_us = start_us;
+     const bool cartridge = stats->request.source == kCartridgeSource;
+-    const bool terrace = stats->request.source == kTerraceSource;
+-    LtPlayer player;
++    const bool race = stats->request.source == kApogeeSource;
++    const bool interactive = race || stats->request.source == kTerraceSource;
++    union { LtPlayer garden; ApGame race; } player;
+     LtVideoBudget budget;
+-    LtVideoBudget *rate = terrace ? &budget : NULL;
+-    if (terrace) {
+-        lt_start(&player, &pending_terrace);
++    LtVideoBudget *rate = interactive ? &budget : NULL;
++    if (interactive) {
++        if (race) ap_start(&player.race, &pending_game.course);
++        else lt_start(&player.garden, &pending_game.terrace);
+         lt_video_start(&budget);
+     }
+ 
+-    for (uint64_t slot = 0; terrace || slot < kRunSlots; ++slot) {
++    for (uint64_t slot = 0; interactive || slot < kRunSlots; ++slot) {
+         const int64_t target_us = start_us + slot * kMicrosPerSecond / kTargetFps;
+         if (!wait_until(target_us)) {
+             stats->result = kPaceError;
+@@ -297,18 +301,28 @@
+             break;
+         }
+ 
+-        if (terrace) {
++        if (interactive) {
+             const uint16_t held = Button_HeldMask();
+             if (held & kButtonBits_B) {
+-                lt_save(checkpoint, &player, &pending_terrace);
++                if (race) ap_save(checkpoint, &player.race, &pending_game.course);
++                else lt_save(checkpoint, &player.garden, &pending_game.terrace);
+                 break;
+             }
+-            lt_step(&player, &pending_terrace,
+-                    (held & kButtonBits_Up ? LT_UP : 0) |
+-                    (held & kButtonBits_Down ? LT_DOWN : 0) |
+-                    (held & kButtonBits_Left ? LT_LEFT : 0) |
+-                    (held & kButtonBits_Right ? LT_RIGHT : 0) |
+-                    (held & kButtonBits_A ? LT_WATER : 0));
++            if (race) {
++                ap_step(&player.race, &pending_game.course,
++                        (held & kButtonBits_Up ? AP_BOOST : 0) |
++                        (held & kButtonBits_Down ? AP_BRAKE : 0) |
++                        (held & kButtonBits_Left ? AP_LEFT : 0) |
++                        (held & kButtonBits_Right ? AP_RIGHT : 0) |
++                        (held & kButtonBits_A ? AP_THROTTLE : 0));
++            } else {
++                lt_step(&player.garden, &pending_game.terrace,
++                        (held & kButtonBits_Up ? LT_UP : 0) |
++                        (held & kButtonBits_Down ? LT_DOWN : 0) |
++                        (held & kButtonBits_Left ? LT_LEFT : 0) |
++                        (held & kButtonBits_Right ? LT_RIGHT : 0) |
++                        (held & kButtonBits_A ? LT_WATER : 0));
++            }
+         }
+ 
+         collect_frame(&frame, stats, rate);
+@@ -331,8 +345,10 @@
+             continue;
+         }
+ 
+-        if (terrace) {
+-            lt_render_quality(pixels, &pending_terrace, &player, budget.quality);
++        if (race) {
++            ap_draw(pixels, &player.race, &pending_game.course, budget.quality);
++        } else if (interactive) {
++            lt_render_quality(pixels, &pending_game.terrace, &player.garden, budget.quality);
+         } else if (cartridge) {
+             render_lab_draw_cartridge_scene(pixels, target_us - start_us,
+                                             stats->request.seed, stats->request.palette);
+@@ -350,7 +366,7 @@
+             stats->result = kMenuClosed;
+             break;
+         }
+-        if ((cartridge || terrace) && stats->completed == 0) {
++        if ((cartridge || interactive) && stats->completed == 0) {
+             stats->first_frame_crc32 = esp_rom_crc32_le(0, (const uint8_t *)pixels,
+                 kRenderLabWidth * kRenderLabHeight * sizeof(*pixels));
+             stats->first_slot = slot;
+@@ -367,7 +383,7 @@
+         queue_frame();
+     }
+ 
+-    if (!terrace && stats->result == kComplete && !wait_until(start_us + kRunSeconds * kMicrosPerSecond)) {
++    if (!interactive && stats->result == kComplete && !wait_until(start_us + kRunSeconds * kMicrosPerSecond)) {
+         stats->result = kPaceError;
+     }
+ 
+@@ -416,7 +432,7 @@
+ 
+     const bool stopped = should_stop();
+     const bool cartridge = request.source != kConsoleSource;
+-    const bool terrace = request.source == kTerraceSource;
++    const bool interactive = request.source == kTerraceSource || request.source == kApogeeSource;
+     const bool expected_menu = OSD_IsVisible() != cartridge;
+     if (draw_buf->flushing && !stopped && expected_menu &&
+         esp_timer_get_time() - request.request_us < kPreviousFlushTimeoutUs) {
+@@ -449,18 +465,18 @@
+         // A physical Menu gesture owns dismissal when visibility was lost mid-run.
+         if (stats.result == kMenuClosed || !OSD_IsVisible()) {
+             stats.restored_menu = wait_for_menu(false);
+-        } else if (terrace) {
+-            stats.restored_menu = close_terrace_menu();
++        } else if (interactive) {
++            stats.restored_menu = close_game_menu();
+         } else if (FPGA_Tx_RequestMenuPulse()) {
+             stats.restored_menu = wait_for_menu(false);
+         }
+     }
+-    if (terrace) Button_ResetAll();
++    if (interactive) Button_ResetAll();
+     portENTER_CRITICAL(&state_lock);
+     // The cartridge can claim this checkpoint after a manual dismissal too.
+-    if (terrace && stats.result == kComplete && pending_terrace_generation == terrace_generation) {
+-        memcpy(terrace_save, checkpoint, sizeof(terrace_save));
+-        terrace_has_save = true;
++    if (interactive && stats.result == kComplete && pending_game_generation == game_generation) {
++        memcpy(game_save, checkpoint, sizeof(game_save));
++        game_has_save = true;
+     }
+     last_run = stats;
+     phase = kRestoring;
+@@ -502,19 +518,20 @@
+     return active;
+ }
+ 
+-bool render_lab_request_terrace(const LtLevel *level, uint32_t transfer_ms)
++bool render_lab_request_game(const OrbitGame *game, uint32_t transfer_ms)
+ {
+     if (OSD_IsVisible()) return false;
+     const int64_t requested_us = esp_timer_get_time();
+     portENTER_CRITICAL(&state_lock);
+     const bool accepted = phase == kIdle;
+     if (accepted) {
+-        pending_terrace = *level;
+-        pending_terrace_generation = terrace_generation;
+-        stop_requested = false;
+-        terrace_has_save = false;
++        pending_game = *game;
++        pending_game_generation = game_generation;
++        stop_requested = false;
++        game_has_save = false;
+         pending_request = (LabRequest){
+-            .request_us = requested_us, .source = kTerraceSource, .transfer_ms = transfer_ms,
++            .request_us = requested_us, .source = game->race ? kApogeeSource : kTerraceSource,
++            .transfer_ms = transfer_ms,
+         };
+         phase = kPending;
+     }
+@@ -522,31 +539,32 @@
+     return accepted;
+ }
+ 
+-uint8_t render_lab_terrace_reply(uint8_t op)
++uint8_t render_lab_game_reply(uint8_t op)
+ {
+     uint8_t reply = CH_FAILED;
+     portENTER_CRITICAL(&state_lock);
+     const bool running = (phase == kPending || phase == kRunning) &&
+-                         pending_request.source == kTerraceSource;
++                         (pending_request.source == kTerraceSource || pending_request.source == kApogeeSource);
+     if (op == LT_STATUS) {
+-        reply = running ? LT_REPLY_BUSY : terrace_has_save ? LT_REPLY_SAVE : CH_FAILED;
+-    } else if (!running && terrace_has_save && op == LT_ACK_SAVE) {
+-        terrace_has_save = false;
++        reply = running ? LT_REPLY_BUSY : game_has_save ? LT_REPLY_SAVE : CH_FAILED;
++    } else if (!running && game_has_save && op == LT_ACK_SAVE) {
++        game_has_save = false;
+         reply = CH_OK;
+-    } else if (!running && terrace_has_save && op >= LT_SAVE_FIRST && op <= LT_SAVE_LAST) {
++    } else if (!running && game_has_save && op >= LT_SAVE_FIRST && op <= LT_SAVE_LAST) {
+         const int digit = op - LT_SAVE_FIRST;
+-        reply = LT_REPLY_NIBBLE | ((terrace_save[digit / 2] >> (digit % 2 * 4)) & 15);
++        reply = LT_REPLY_NIBBLE | ((game_save[digit / 2] >> (digit % 2 * 4)) & 15);
+     }
+     portEXIT_CRITICAL(&state_lock);
+     return reply;
+ }
+ 
+-void render_lab_terrace_disconnect(void)
++void render_lab_game_disconnect(void)
+ {
+     portENTER_CRITICAL(&state_lock);
+-    ++terrace_generation;
+-    terrace_has_save = false;
+-    if ((phase == kPending || phase == kRunning) && pending_request.source == kTerraceSource)
++    ++game_generation;
++    game_has_save = false;
++    if ((phase == kPending || phase == kRunning) &&
++        (pending_request.source == kTerraceSource || pending_request.source == kApogeeSource))
+         stop_requested = true;
+     portEXIT_CRITICAL(&state_lock);
+ }
+@@ -554,6 +572,7 @@
+ static const char *source_name(LabSource source)
+ {
+     if (source == kTerraceSource) return "terrace";
++    if (source == kApogeeSource) return "apogee";
+     return source == kCartridgeSource ? "cartridge" : "console";
+ }
+ 
+@@ -612,7 +631,7 @@
+            stats.start_us, stats.first_spi_us, stats.first_slot,
+            stats.completed ? stats.first_frame_crc32 : 0,
+            (unsigned)stats.opened_menu, (unsigned)stats.restored_menu);
+-    if (stats.request.source == kTerraceSource) {
++    if (stats.request.source == kTerraceSource || stats.request.source == kApogeeSource) {
+         printf(" transfer_ms=%" PRIu32 " quality_min=%u quality_last=%u target_floor_fps=%u quality_changes=%u",
+                stats.request.transfer_ms, (unsigned)stats.quality_min, (unsigned)stats.quality_last,
+                (unsigned)stats.target_floor_fps, (unsigned)stats.quality_changes);
+--- a/main/home_radio.c
++++ b/main/home_radio.c
+@@ -300,9 +300,21 @@
+         ble_initialized = false;
+         xSemaphoreTake(ble_synced, 0);
+     }
++}
++
++static size_t native_pack_size(const uint8_t header[4]) {
++    const size_t garden = lt_package_size(header);
++    return garden ? garden : ap_package_size(header);
++}
++
++static bool native_pack_decode(void *data, const uint8_t *bytes, size_t size) {
++    OrbitGame *game = data;
++    game->race = bytes[0] == 'A' && bytes[1] == 'P';
++    return game->race ? ap_decode(&game->course, bytes, size) : lt_decode(&game->terrace, bytes, size);
+ }
+ 
+ static void radio_task(void *arg) {
++    static const LtPackFormat format = {native_pack_size, native_pack_decode};
+     (void)arg;
+     bool wifi_ready = false, wifi_init_tried = false;
+     uint32_t applied_revision = 0;
+@@ -310,7 +322,7 @@
+     bool home_ok = false, was_active = false;
+     uint8_t sequence = 0, last_op = 0, reply = CH_WAIT, states = 0;
+     CartDemoUpload demo = {0};
+-    LtUpload terrace = {0};
++    LtUpload upload = {0};
+     int64_t transfer_started_us = 0;
+     uint32_t transfer_ms = 0;
+ 
+@@ -329,8 +341,8 @@
+         if (!get_request(&seq, &op)) {
+             if (was_active) {
+                 cart_demo_reset(&demo);
+-                lt_reset_upload(&terrace);
+-                render_lab_terrace_disconnect();
++                lt_reset_upload(&upload);
++                render_lab_game_disconnect();
+                 if (ntp_running) esp_netif_sntp_deinit();
+                 ntp_running = home_ok = was_active = false;
+                 try_at = probe_at = 0;
+@@ -395,29 +407,29 @@
+                 break;
+             case CH_GET_CAPABILITIES:
+                 reply = CH_SDK_VALUE_BASE | CH_CAP_WIFI_STATUS | CH_CAP_BLE_SCAN | CH_CAP_CART_DEMO |
+-                        LT_CAP | LT_CAP_PREFETCH;
++                        LT_CAP | LT_CAP_PREFETCH | AP_CAP;
+                 wake_reply = true;
+                 break;
+             default: {
+                 if (op == LT_STATUS || op == LT_ACK_SAVE || (op >= LT_SAVE_FIRST && op <= LT_SAVE_LAST)) {
+-                    reply = render_lab_terrace_reply(op);
++                    reply = render_lab_game_reply(op);
+                     wake_reply = true;
+                     break;
+                 }
+-                LtLevel level;
++                OrbitGame game = {0};
+                 const uint32_t now_ms = (uint32_t)now * portTICK_PERIOD_MS;
+-                const enum LtWireResult terrace_result = lt_receive(&terrace, op, now_ms, &level);
+-                if (terrace_result != LtUnhandled) {
++                const enum LtWireResult pack_result = lt_receive_pack(&upload, op, now_ms, &format, &game);
++                if (pack_result != LtUnhandled) {
+                     if (op == LT_BEGIN) {
+-                        render_lab_terrace_disconnect();
++                        render_lab_game_disconnect();
+                         transfer_started_us = esp_timer_get_time();
+                     }
+-                    if (op == LT_COMMIT && terrace_result == LtAccepted) {
++                    if (op == LT_COMMIT && pack_result == LtAccepted) {
+                         transfer_ms = (esp_timer_get_time() - transfer_started_us) / 1000;
+                         ESP_LOGI("terrace", "Cartridge scene prepared in %lu ms", (unsigned long)transfer_ms);
+                     }
+-                    reply = terrace_result == LtAccepted ||
+-                            (terrace_result == LtStartGame && render_lab_request_terrace(&level, transfer_ms)) ? CH_OK : CH_FAILED;
++                    reply = pack_result == LtAccepted ||
++                            (pack_result == LtStartGame && render_lab_request_game(&game, transfer_ms)) ? CH_OK : CH_FAILED;
+                     wake_reply = true;
+                     break;
+                 }

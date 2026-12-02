@@ -1,0 +1,350 @@
+diff --git a/esp32t/evt1_x2.gprj b/esp32t/evt1_x2.gprj
+index 6a38908..95cf7ce 100644
+--- a/esp32t/evt1_x2.gprj
++++ b/esp32t/evt1_x2.gprj
+@@ -22,6 +22,7 @@
+         <File path="src/rtl/BSP/mm_burst_write.v" type="file.verilog" enable="1"/>
+         <File path="src/rtl/BSP/polling_master_8_16.v" type="file.verilog" enable="1"/>
+         <File path="src/rtl/BSP/qspi_slave.v" type="file.verilog" enable="1"/>
++        <File path="src/rtl/BSP/chromatic_mailbox.v" type="file.verilog" enable="1"/>
+         <File path="src/rtl/BSP/system_monitor.sv" type="file.verilog" enable="1"/>
+         <File path="src/rtl/BSP/system_monitor_arbiter.sv" type="file.verilog" enable="1"/>
+         <File path="src/rtl/BSP/tlv320_init.v" type="file.verilog" enable="1"/>
+diff --git a/esp32t/src/rtl/BSP/chromatic_mailbox.v b/esp32t/src/rtl/BSP/chromatic_mailbox.v
+new file mode 100644
+index 0000000..6a36465
+--- /dev/null
++++ b/esp32t/src/rtl/BSP/chromatic_mailbox.v
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Register mailbox between the Game Boy bus and the system-monitor UART.
++module chromatic_mailbox #(
++    parameter HOST_TIMEOUT_CYCLES = 16777216,
++    parameter HEARTBEAT_CYCLES = 262144
++)(
++    input cpu_clk, input cpu_reset,
++    input [15:0] cpu_addr, input [7:0] cpu_write,
++    input cpu_strobe, input cgb_running,
++    output cpu_selected, output reg [7:0] cpu_read,
++    input mcu_clk, input mcu_reset,
++    input [31:0] mcu_status, input mcu_status_valid,
++    input request_taken,
++    output request_due, output [15:0] request_data
++);
++    reg first_key = 0, enabled = 0;
++    reg [7:0] sequence_id = 0, command = 0, reply = 0;
++    reg [7:0] flags = 0, states = 0;
++    reg [31:0] timeout_cycles = 0;
++    wire host_alive = timeout_cycles != 0;
++
++    // The UART source holds the word until the next complete packet (many
++    // CPU clocks later). A synchronized toggle transfers each snapshot.
++    reg [31:0] status_hold = 0;
++    reg status_token = 0;
++    reg status_sync_1 = 0, status_sync_2 = 0, status_seen = 0;
++    always @(posedge mcu_clk) begin
++        if (mcu_reset) begin
++            status_hold <= 0;
++            status_token <= 0;
++        end else if (mcu_status_valid) begin
++            status_hold <= mcu_status;
++            status_token <= ~status_token;
++        end
++    end
++
++    wire in_range = cpu_addr >= 16'hFF60 && cpu_addr <= 16'hFF65;
++    assign cpu_selected = cgb_running && enabled && in_range;
++    always @* begin
++        case (cpu_addr[2:0])
++            0: cpu_read = 8'hC3;
++            2: cpu_read = host_alive ? flags : 8'h00;
++            3: cpu_read = reply;
++            4: cpu_read = host_alive ? states : 8'h00;
++            5: cpu_read = command != 0 ? 8'h01 : 8'h00;
++            default: cpu_read = 8'hFF;
++        endcase
++    end
++
++    always @(posedge cpu_clk) begin
++        status_sync_1 <= status_token;
++        status_sync_2 <= status_sync_1;
++        status_seen <= status_sync_2;
++        if (cpu_reset) begin
++            first_key <= 0;
++            enabled <= 0;
++            command <= 0;
++            reply <= 0;
++            flags <= 0;
++            states <= 0;
++            timeout_cycles <= 0;
++        end else begin
++            if (host_alive) timeout_cycles <= timeout_cycles - 1;
++            if (enabled && status_sync_2 != status_seen) begin
++                timeout_cycles <= HOST_TIMEOUT_CYCLES;
++                flags <= status_hold[15:8];
++                states <= status_hold[7:0];
++                if (command != 0 && status_hold[31:24] == sequence_id && status_hold[23:16] != 0) begin
++                    command <= 0;
++                    reply <= status_hold[23:16];
++                end
++            end
++            if (cpu_strobe && cgb_running) begin
++                if (cpu_addr == 16'hFF60 && !enabled) begin
++                    first_key <= cpu_write == 8'hC7;
++                    if (first_key && cpu_write == 8'h39) enabled <= 1;
++                end else if (cpu_addr == 16'hFF61 && enabled) begin
++                    if (cpu_write == 0) command <= 0;
++                    else if (host_alive && command == 0) begin
++                        sequence_id <= sequence_id + 1;
++                        command <= cpu_write;
++                        reply <= 0;
++                    end
++                end
++            end
++        end
++    end
++
++    // Request words change on button presses or resets. Accept a word after
++    // two equal synchronized samples, then snapshot it at the UART packet.
++    reg [16:0] request_sync_1 = 0, request_sync_2 = 0, request_prev = 0, request_stable = 0;
++    reg [31:0] interval = 0;
++    reg [15:0] last_request = 0;
++    assign request_data = request_stable[15:0];
++    // Let a new command use the UART immediately. Periodic packets still
++    // keep the radio lease alive and retry commands if a response was lost.
++    assign request_due = request_stable[16] &&
++                         (interval == 0 || (request_data[7:0] != 0 && request_data != last_request));
++
++    always @(posedge mcu_clk) begin
++        if (mcu_reset) begin
++            request_sync_1 <= 0;
++            request_sync_2 <= 0;
++            request_prev <= 0;
++            request_stable <= 0;
++            interval <= 0;
++            last_request <= 0;
++        end else begin
++            request_sync_1 <= {enabled, sequence_id, command};
++            request_sync_2 <= request_sync_1;
++            request_prev <= request_sync_2;
++            if (request_sync_2 == request_prev) request_stable <= request_prev;
++            if (!request_stable[16]) begin
++                interval <= 0;
++                last_request <= 0;
++            end else if (request_taken) begin
++                interval <= HEARTBEAT_CYCLES - 1;
++                last_request <= request_data;
++            end else if (interval != 0) interval <= interval - 1;
++        end
++    end
++endmodule
+diff --git a/esp32t/src/rtl/BSP/system_monitor.sv b/esp32t/src/rtl/BSP/system_monitor.sv
+index 3a4dd41..6e8684d 100644
+--- a/esp32t/src/rtl/BSP/system_monitor.sv
++++ b/esp32t/src/rtl/BSP/system_monitor.sv
+@@ -1,6 +1,11 @@
+ // system_monitor.v
+ 
+ module system_monitor(
++    output  [31:0]      home_status,
++    output              home_status_valid,
++    input               home_request_due,
++    output              home_request_taken,
++    input   [15:0]      home_request,
+     input               appear_off,
+     input               clk,
+     input               reset,
+@@ -57,14 +62,23 @@ module system_monitor(
+     localparam [1:0] PALETTE_HOTKEY_EVENT_UP   = 2'd1;
+     localparam [1:0] PALETTE_HOTKEY_EVENT_DOWN = 2'd2;
+ 
+-    localparam NUM_CH = 10;
++    localparam NUM_CH = 11;
+     wire [$clog2(NUM_CH)-1:0] tx_channel;
+     wire write_done;
++    wire write;
+ 
+     wire    [6:0]   rx_address;
+     wire    [79:0]  rx_data;
+     wire            rx_data_val;
+ 
++    assign home_status = rx_data[31:0];
++    assign home_status_valid = rx_data_val && rx_address == 7'h0F;
++    assign home_request_taken = write && tx_channel == 4'd10;
++    reg [15:0] home_packet = 0;
++    always @(posedge clk) begin
++        if (home_request_taken) home_packet <= home_request;
++    end
++
+     reg [15:0] btnMenu_sr;
+     reg btnMenu_r1;
+     reg btnMenu_r2;
+@@ -463,7 +477,6 @@ module system_monitor(
+    end
+ 
+     wire [6:0] tx_address;
+-    wire       write;
+ 
+ 
+     wire [13:0] buttons = {
+@@ -484,13 +497,14 @@ module system_monitor(
+     reg [13:0] version = {
+         1'd0,  // 1 bit reserved
+         1'd0,  // 1 bit debug,
+-        6'd14, // 6 bits minor version
++        6'd61, // Orbit mailbox with immediate command scheduling
+         6'd18  // 6 bits major version
+     };
+ 
+ 
+     wire [NUM_CH-1:0] channelsNewDataValid =
+     {
++        home_request_due && !appear_off,                             // Chromatic Home mailbox
+         request_gpd,                                  // Game Palette Data
+         ~menuDisabled | request_SystemStatusExtended, // System Status Extended
+         ~menuDisabled,                                // reserved
+@@ -516,6 +530,7 @@ module system_monitor(
+                               (tx_channel == 7) ? 8'd4 : // reserved
+                               (tx_channel == 8) ? 8'd4 : // System Status Extended
+                               (tx_channel == 9) ? 8'd8 : // BG Palette Data
++                              (tx_channel == 10) ? 8'd2 : // Chromatic Home
+                               8'd1;
+ 
+     wire [7:0] tx_bytepos;
+@@ -576,6 +591,9 @@ module system_monitor(
+             {4'd9, 8'd6}:    tx_senddata = gpd[55:48]; 
+             {4'd9, 8'd7}:    tx_senddata = gpd[63:56];           
+ 
++            {4'd10, 8'd0}:   tx_senddata = home_packet[15:8];
++            {4'd10, 8'd1}:   tx_senddata = home_packet[7:0];
++
+             default:         tx_senddata = 8'd0;
+         endcase
+     end
+diff --git a/esp32t/src/rtl/BSP/system_monitor_arbiter.sv b/esp32t/src/rtl/BSP/system_monitor_arbiter.sv
+index de4a2d3..3ddebc8 100644
+--- a/esp32t/src/rtl/BSP/system_monitor_arbiter.sv
++++ b/esp32t/src/rtl/BSP/system_monitor_arbiter.sv
+@@ -16,7 +16,7 @@ module system_monitor_arbiter
+     output  reg                      write
+ );
+ 
+-    reg         channelsDataRefreshRequest [NUM_CH-1:0] = '{default: 0};    
++    reg [NUM_CH-1:0] channelsDataRefreshRequest = '0;
+     reg [$clog2(NUM_CH)-1:0]    active_channel = 'd0;
+     reg [$clog2(NUM_CH)-1:0]    next_channel = 'd0;
+     reg                         write_active;
+diff --git a/esp32t/src/rtl/EMU/CORE/gb.v b/esp32t/src/rtl/EMU/CORE/gb.v
+index 61144f4..d45e8df 100644
+--- a/esp32t/src/rtl/EMU/CORE/gb.v
++++ b/esp32t/src/rtl/EMU/CORE/gb.v
+@@ -20,6 +20,13 @@
+ //
+ 
+ module gb (
++    input               home_mcu_clk,
++    input               home_mcu_reset,
++    input   [31:0]      home_status,
++    input               home_status_valid,
++    output              home_request_due,
++    input               home_request_taken,
++    output  [15:0]      home_request,
+    input reset,
+    
+     input clk_sys,
+@@ -315,6 +322,7 @@ always @(posedge clk_sys) begin
+ // http://gameboy.mongenel.com/dmg/asmmemmap.html
+ wire [7:0] cpu_di = 
+         irq_ack?irq_vec:
++        home_selected?home_read:
+         sel_if?{3'b111, if_r}:  // interrupt flag register
+         sel_rp? ir_reg_mask:
+         sel_wram_bank?{5'h1f,wram_bank}:
+@@ -353,6 +361,20 @@ wire ce_cpu = cpu_speed ? ce_2x:ce;
+ wire hdma_cpu_stop = (isGBC & hdma_active & cpu_rd_n & cpu_wr_n);
+ wire cpu_clken = ~hdma_cpu_stop & ce_cpu;
+ 
++wire home_selected;
++wire [7:0] home_read;
++chromatic_mailbox u_chromatic_mailbox (
++    .cpu_clk(clk_sys), .cpu_reset(reset | reset_ss),
++    .cpu_addr(cpu_addr), .cpu_write(cpu_do),
++    .cpu_strobe(ce_cpu && !cpu_wr_n_edge),
++    .cgb_running(isGBC && isGBC_mode && !boot_rom_enabled),
++    .cpu_selected(home_selected), .cpu_read(home_read),
++    .mcu_clk(home_mcu_clk), .mcu_reset(home_mcu_reset),
++    .mcu_status(home_status), .mcu_status_valid(home_status_valid),
++    .request_taken(home_request_taken),
++    .request_due(home_request_due), .request_data(home_request)
++);
++
+ reg reset_r  = 1;
+ 
+ //sync reset with clock
+diff --git a/esp32t/src/rtl/EMU/emu_system_top.v b/esp32t/src/rtl/EMU/emu_system_top.v
+index b3fee7b..4a6c04e 100644
+--- a/esp32t/src/rtl/EMU/emu_system_top.v
++++ b/esp32t/src/rtl/EMU/emu_system_top.v
+@@ -2,6 +2,13 @@
+ 
+ module emu_system_top
+ (
++    input               home_mcu_clk,
++    input               home_mcu_reset,
++    input   [31:0]      home_status,
++    input               home_status_valid,
++    output              home_request_due,
++    input               home_request_taken,
++    output  [15:0]      home_request,
+     input               hclk,
+     input               pclk,
+     input               fclk, 
+@@ -318,6 +325,13 @@ module emu_system_top
+ 
+ 
+     gb u_gb(
++        .home_mcu_clk(home_mcu_clk),
++        .home_mcu_reset(home_mcu_reset),
++        .home_status(home_status),
++        .home_status_valid(home_status_valid),
++        .home_request_due(home_request_due),
++        .home_request_taken(home_request_taken),
++        .home_request(home_request),
+         .reset(gbreset),
+ 
+         .clk_sys(hclk),
+diff --git a/esp32t/src/top.v b/esp32t/src/top.v
+index fa60189..77559a6 100644
+--- a/esp32t/src/top.v
++++ b/esp32t/src/top.v
+@@ -572,7 +572,18 @@ module top #(
+         .CART_PWR_EN(CART_PWR_EN)
+     );
+ 
++    wire [31:0] home_status;
++    wire home_status_valid, home_request_due, home_request_taken;
++    wire [15:0] home_request;
++
+     emu_system_top u_emu_system_top(
++        .home_mcu_clk(gClk),
++        .home_mcu_reset(~lock_o),
++        .home_status(home_status),
++        .home_status_valid(home_status_valid),
++        .home_request_due(home_request_due),
++        .home_request_taken(home_request_taken),
++        .home_request(home_request),
+         .o_emulator_reset (emulator_was_reset),
+         .hclk(hClk),
+         .pclk(pClk),
+@@ -794,6 +805,11 @@ module top #(
+ 
+ 
+     system_monitor u_system_monitor(
++        .home_status(home_status),
++        .home_status_valid(home_status_valid),
++        .home_request_due(home_request_due),
++        .home_request_taken(home_request_taken),
++        .home_request(home_request),
+         .appear_off (appear_off),
+         .clk(gClk),
+         .reset(~lock_o),

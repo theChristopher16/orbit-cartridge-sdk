@@ -1,0 +1,609 @@
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -17,4 +17,5 @@
+ endif()
+ 
+ target_sources(${COMPONENT_LIB} PRIVATE "render_lab.c" "render_lab_scene.c")
+-target_sources(${COMPONENT_LIB} PRIVATE "cart_demo.c")
++target_sources(${COMPONENT_LIB} PRIVATE "cart_demo.c" "terrace.c" "terrace_wire.c")
++set_source_files_properties(terrace.c PROPERTIES COMPILE_OPTIONS "-O2")
+--- a/main/fpga_tx.c
++++ b/main/fpga_tx.c
+@@ -52,7 +52,8 @@
+ 
+     kTxFlag_AllFlags         = ((1 << kNumFlags) - 1),
+     kTxFlag_MenuPulse        = (1 << kNumFlags),
+-    kTxFlag_Work             = (kTxFlag_AllFlags & ~kTxFlag_Resume) | kTxFlag_MenuPulse,
++    kTxFlag_HomeReply        = (1 << (kNumFlags + 1)),
++    kTxFlag_Work             = (kTxFlag_AllFlags & ~kTxFlag_Resume) | kTxFlag_MenuPulse | kTxFlag_HomeReply,
+ } TxFlags_t;
+ 
+ typedef enum {
+@@ -288,6 +289,11 @@
+     ESP_LOGE(TAG, "TxTask loop exited");
+ }
+ 
++void FPGA_Tx_RequestHomeStatus(void)
++{
++    if (xEventGroupHandle != NULL) xEventGroupSetBits(xEventGroupHandle, kTxFlag_HomeReply);
++}
++
+ void FPGA_Tx_Resume(void)
+ {
+    (void) xEventGroupSetBits(xEventGroupHandle, kTxFlag_Resume);
+--- a/main/fpga_tx.h
++++ b/main/fpga_tx.h
+@@ -11,6 +11,7 @@
+ void FPGA_Tx_Resume(void);
+ void FPGA_Tx_Pause(void);
+ void FPGA_Tx_SendAll(void);
++void FPGA_Tx_RequestHomeStatus(void);
+ void FPGA_Tx_WriteBrightness(void);
+ void FPGA_Tx_SendSysCtl(void);
+ void FPGA_Tx_PokeButtons(void);
+--- a/components/button/button.c
++++ b/components/button/button.c
+@@ -90,6 +90,17 @@
+     }
+ }
+ 
++uint16_t Button_HeldMask(void)
++{
++    uint16_t held = 0;
++    if (Mutex_Take(kMutexKey_Buttons) == kMutexResult_Ok)
++    {
++        held = _PrevButtons;
++        (void) Mutex_Give(kMutexKey_Buttons);
++    }
++    return held;
++}
++
+ ButtonState_t Button_GetState(const Button_t b)
+ {
+     if (((unsigned)b >= kNumButtons) || (b == kButton_Select))
+--- a/components/button/button.h
++++ b/components/button/button.h
+@@ -40,6 +40,7 @@
+ typedef void (*fnOnButtonPokeCb_t)(void);
+ 
+ void Button_Update(const uint16_t NewButtons);
++uint16_t Button_HeldMask(void);
+ ButtonState_t Button_GetState(const Button_t b);
+ const char* Button_GetNameStr(const Button_t b);
+ const char* Button_GetStateStr(const ButtonState_t s);
+--- a/main/render_lab.h
++++ b/main/render_lab.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "terrace.h"
++
+ #include "esp_err.h"
+ #include "lvgl.h"
+ 
+@@ -13,6 +15,9 @@
+ 
+ /* True while the cartridge session needs the renderer and native menu link awake. */
+ bool render_lab_cartridge_active(void);
++bool render_lab_request_terrace(const LtLevel *level, uint32_t transfer_ms);
++uint8_t render_lab_terrace_reply(uint8_t op);
++void render_lab_terrace_disconnect(void);
+ 
+ /* Called only on the LVGL task. Returns true while the lab owns the display. */
+ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+--- a/main/render_lab.c
++++ b/main/render_lab.c
+@@ -1,5 +1,7 @@
+ #include "render_lab.h"
+ #include "render_lab_scene.h"
++#include "button.h"
++#include "home_protocol.h"
+ 
+ #include "esp_attr.h"
+ #include "esp_console.h"
+@@ -23,6 +25,7 @@
+     kPreviousFlushTimeoutUs = 250000,
+     kTransferTimeoutUs = 100000,
+     kCartButtonReleaseMs = 150,
++    kTerraceButtonReleaseTimeoutUs = 1500000,
+     kMenuPulseTimeoutUs = 600000,
+     kMenuStableUs = 60000,
+ };
+@@ -50,6 +53,7 @@
+ typedef enum {
+     kConsoleSource,
+     kCartridgeSource,
++    kTerraceSource,
+ } LabSource;
+ 
+ typedef struct {
+@@ -57,6 +61,7 @@
+     LabSource source;
+     uint16_t seed;
+     uint8_t palette;
++    uint32_t transfer_ms;
+ } LabRequest;
+ 
+ typedef struct {
+@@ -67,21 +72,23 @@
+     uint32_t first_slot;
+     bool opened_menu;
+     bool restored_menu;
+-    uint32_t elapsed_us;
++    uint64_t elapsed_us;
+     uint32_t rendered;
+     uint32_t completed;
+     uint32_t missed_slots;
+     uint32_t late_transfers;
+-    uint32_t render_total_us;
++    uint64_t render_total_us;
+     uint32_t render_max_us;
+-    uint32_t transfer_total_us;
++    uint64_t transfer_total_us;
+     uint32_t transfer_max_us;
++    uint8_t quality_min, quality_last, target_floor_fps, quality_changes;
+     LabResult result;
+ } LabStats;
+ 
+ typedef struct {
+     int64_t start_us;
+     int64_t deadline_us;
++    uint32_t render_us;
+     bool pending;
+ } Frame;
+ 
+@@ -89,6 +96,10 @@
+ static LabPhase phase;
+ static bool stop_requested;
+ static LabRequest pending_request;
++static LtLevel pending_terrace;
++static uint32_t terrace_generation, pending_terrace_generation;
++static uint8_t terrace_save[LT_SAVE_BYTES];
++static bool terrace_has_save;
+ static LabStats last_run;
+ static bool transfer_active;
+ static int64_t transfer_done_us;
+@@ -142,7 +153,7 @@
+     return active;
+ }
+ 
+-static void collect_frame(Frame *frame, LabStats *stats)
++static void collect_frame(Frame *frame, LabStats *stats, LtVideoBudget *budget)
+ {
+     int64_t finished_us;
+     if (!frame->pending || spi_is_active(&finished_us)) {
+@@ -161,6 +172,7 @@
+     if (finished_us > frame->deadline_us) {
+         stats->late_transfers++;
+     }
++    if (budget) lt_video_record(budget, frame->render_us + transfer_us);
+     frame->pending = false;
+ }
+ 
+@@ -214,7 +226,35 @@
+     return kMenuOpenTimeout;
+ }
+ 
+-static void run_benchmark(LabStats *stats, uint16_t *pixels, void (*queue_frame)(void))
++static void wait_for_terrace_button_release(void)
++{
++    const int64_t deadline_us = esp_timer_get_time() + kTerraceButtonReleaseTimeoutUs;
++    int64_t idle_since_us = -1;
++    while (OSD_IsVisible() && esp_timer_get_time() < deadline_us) {
++        const int64_t now_us = esp_timer_get_time();
++        if (Button_HeldMask() != kButtonBits_None) {
++            idle_since_us = -1;
++        } else if (idle_since_us < 0) {
++            idle_since_us = now_us;
++        } else if (now_us - idle_since_us >= kMenuStableUs) {
++            return;
++        }
++        vTaskDelay(1);
++    }
++}
++
++static bool close_terrace_menu(void)
++{
++    // The FPGA discards a Menu gesture if any gameplay button is held during it.
++    for (unsigned attempt = 0; attempt < 2; ++attempt) {
++        wait_for_terrace_button_release();
++        if ((!OSD_IsVisible() || FPGA_Tx_RequestMenuPulse()) && wait_for_menu(false)) return true;
++    }
++    return wait_for_menu(false);
++}
++
++static void run_benchmark(LabStats *stats, uint16_t *pixels, void (*queue_frame)(void),
++                          uint8_t checkpoint[LT_SAVE_BYTES])
+ {
+     Frame frame = {0};
+ 
+@@ -233,9 +273,17 @@
+     const int64_t start_us = esp_timer_get_time();
+     stats->start_us = start_us;
+     const bool cartridge = stats->request.source == kCartridgeSource;
+-    for (unsigned slot = 0; slot < kRunSlots; ++slot) {
++    const bool terrace = stats->request.source == kTerraceSource;
++    LtPlayer player;
++    LtVideoBudget budget;
++    LtVideoBudget *rate = terrace ? &budget : NULL;
++    if (terrace) {
++        lt_start(&player, &pending_terrace);
++        lt_video_start(&budget);
++    }
++
++    for (uint64_t slot = 0; terrace || slot < kRunSlots; ++slot) {
+         const int64_t target_us = start_us + slot * kMicrosPerSecond / kTargetFps;
+-        const int64_t deadline_us = start_us + (slot + 1) * kMicrosPerSecond / kTargetFps;
+         if (!wait_until(target_us)) {
+             stats->result = kPaceError;
+             break;
+@@ -249,7 +297,24 @@
+             break;
+         }
+ 
+-        collect_frame(&frame, stats);
++        if (terrace) {
++            const uint16_t held = Button_HeldMask();
++            if (held & kButtonBits_B) {
++                lt_save(checkpoint, &player, &pending_terrace);
++                break;
++            }
++            lt_step(&player, &pending_terrace,
++                    (held & kButtonBits_Up ? LT_UP : 0) |
++                    (held & kButtonBits_Down ? LT_DOWN : 0) |
++                    (held & kButtonBits_Left ? LT_LEFT : 0) |
++                    (held & kButtonBits_Right ? LT_RIGHT : 0) |
++                    (held & kButtonBits_A ? LT_WATER : 0));
++        }
++
++        collect_frame(&frame, stats, rate);
++        const unsigned interval = rate ? rate->interval : 1;
++        if (interval == 2 && (slot & 1)) continue;
++        const int64_t deadline_us = start_us + (slot + interval) * kMicrosPerSecond / kTargetFps;
+         const int64_t render_start_us = esp_timer_get_time();
+         if (frame.pending) {
+             if (render_start_us - frame.start_us >= kTransferTimeoutUs) {
+@@ -257,14 +322,18 @@
+                 break;
+             }
+             stats->missed_slots++;
++            if (rate) lt_video_record(rate, (uint32_t)(deadline_us - target_us + 1000));
+             continue;
+         }
+         if (render_start_us >= deadline_us) {
+             stats->missed_slots++;
++            if (rate) lt_video_record(rate, (uint32_t)(deadline_us - target_us + 1000));
+             continue;
+         }
+ 
+-        if (cartridge) {
++        if (terrace) {
++            lt_render_quality(pixels, &pending_terrace, &player, budget.quality);
++        } else if (cartridge) {
+             render_lab_draw_cartridge_scene(pixels, target_us - start_us,
+                                             stats->request.seed, stats->request.palette);
+         } else {
+@@ -281,7 +350,7 @@
+             stats->result = kMenuClosed;
+             break;
+         }
+-        if (cartridge && stats->completed == 0) {
++        if ((cartridge || terrace) && stats->completed == 0) {
+             stats->first_frame_crc32 = esp_rom_crc32_le(0, (const uint8_t *)pixels,
+                 kRenderLabWidth * kRenderLabHeight * sizeof(*pixels));
+             stats->first_slot = slot;
+@@ -292,20 +361,27 @@
+         frame = (Frame) {
+             .start_us = esp_timer_get_time(),
+             .deadline_us = deadline_us,
++            .render_us = render_us,
+             .pending = true,
+         };
+         queue_frame();
+     }
+ 
+-    if (stats->result == kComplete && !wait_until(start_us + kRunSeconds * kMicrosPerSecond)) {
++    if (!terrace && stats->result == kComplete && !wait_until(start_us + kRunSeconds * kMicrosPerSecond)) {
+         stats->result = kPaceError;
+     }
+ 
+-    collect_frame(&frame, stats);
++    collect_frame(&frame, stats, rate);
+     while (frame.pending && esp_timer_get_time() - frame.start_us < kTransferTimeoutUs) {
+         vTaskDelay(1);
+-        collect_frame(&frame, stats);
++        collect_frame(&frame, stats, rate);
+     }
++    if (rate) {
++        stats->quality_min = budget.lowest_quality;
++        stats->quality_last = budget.quality;
++        stats->target_floor_fps = kTargetFps / budget.max_interval;
++        stats->quality_changes = budget.changes;
++    }
+     if (frame.pending) {
+         stats->result = kTransferTimeout;
+     }
+@@ -339,7 +415,8 @@
+     }
+ 
+     const bool stopped = should_stop();
+-    const bool cartridge = request.source == kCartridgeSource;
++    const bool cartridge = request.source != kConsoleSource;
++    const bool terrace = request.source == kTerraceSource;
+     const bool expected_menu = OSD_IsVisible() != cartridge;
+     if (draw_buf->flushing && !stopped && expected_menu &&
+         esp_timer_get_time() - request.request_us < kPreviousFlushTimeoutUs) {
+@@ -361,21 +438,30 @@
+     portEXIT_CRITICAL(&state_lock);
+ 
+     LabStats stats = {.request = request};
++    uint8_t checkpoint[LT_SAVE_BYTES] = {0};
+     if (cartridge) {
+         stats.result = open_cartridge_menu(&stats.opened_menu);
+     }
+     if (stats.result == kNoResult) {
+-        run_benchmark(&stats, pixels, queue_frame);
++        run_benchmark(&stats, pixels, queue_frame, checkpoint);
+     }
+     if (stats.opened_menu) {
+         // A physical Menu gesture owns dismissal when visibility was lost mid-run.
+         if (stats.result == kMenuClosed || !OSD_IsVisible()) {
+             stats.restored_menu = wait_for_menu(false);
++        } else if (terrace) {
++            stats.restored_menu = close_terrace_menu();
+         } else if (FPGA_Tx_RequestMenuPulse()) {
+             stats.restored_menu = wait_for_menu(false);
+         }
+     }
++    if (terrace) Button_ResetAll();
+     portENTER_CRITICAL(&state_lock);
++    // The cartridge can claim this checkpoint after a manual dismissal too.
++    if (terrace && stats.result == kComplete && pending_terrace_generation == terrace_generation) {
++        memcpy(terrace_save, checkpoint, sizeof(terrace_save));
++        terrace_has_save = true;
++    }
+     last_run = stats;
+     phase = kRestoring;
+     portEXIT_CRITICAL(&state_lock);
+@@ -411,13 +497,63 @@
+ {
+     portENTER_CRITICAL(&state_lock);
+     const bool active = (phase == kPending || phase == kRunning) &&
+-        pending_request.source == kCartridgeSource;
++        pending_request.source != kConsoleSource;
+     portEXIT_CRITICAL(&state_lock);
+     return active;
++}
++
++bool render_lab_request_terrace(const LtLevel *level, uint32_t transfer_ms)
++{
++    if (OSD_IsVisible()) return false;
++    const int64_t requested_us = esp_timer_get_time();
++    portENTER_CRITICAL(&state_lock);
++    const bool accepted = phase == kIdle;
++    if (accepted) {
++        pending_terrace = *level;
++        pending_terrace_generation = terrace_generation;
++        stop_requested = false;
++        terrace_has_save = false;
++        pending_request = (LabRequest){
++            .request_us = requested_us, .source = kTerraceSource, .transfer_ms = transfer_ms,
++        };
++        phase = kPending;
++    }
++    portEXIT_CRITICAL(&state_lock);
++    return accepted;
+ }
+ 
++uint8_t render_lab_terrace_reply(uint8_t op)
++{
++    uint8_t reply = CH_FAILED;
++    portENTER_CRITICAL(&state_lock);
++    const bool running = (phase == kPending || phase == kRunning) &&
++                         pending_request.source == kTerraceSource;
++    if (op == LT_STATUS) {
++        reply = running ? LT_REPLY_BUSY : terrace_has_save ? LT_REPLY_SAVE : CH_FAILED;
++    } else if (!running && terrace_has_save && op == LT_ACK_SAVE) {
++        terrace_has_save = false;
++        reply = CH_OK;
++    } else if (!running && terrace_has_save && op >= LT_SAVE_FIRST && op <= LT_SAVE_LAST) {
++        const int digit = op - LT_SAVE_FIRST;
++        reply = LT_REPLY_NIBBLE | ((terrace_save[digit / 2] >> (digit % 2 * 4)) & 15);
++    }
++    portEXIT_CRITICAL(&state_lock);
++    return reply;
++}
++
++void render_lab_terrace_disconnect(void)
++{
++    portENTER_CRITICAL(&state_lock);
++    ++terrace_generation;
++    terrace_has_save = false;
++    if ((phase == kPending || phase == kRunning) && pending_request.source == kTerraceSource)
++        stop_requested = true;
++    portEXIT_CRITICAL(&state_lock);
++}
++
+ static const char *source_name(LabSource source)
+ {
++    if (source == kTerraceSource) return "terrace";
+     return source == kCartridgeSource ? "cartridge" : "console";
+ }
+ 
+@@ -460,14 +596,14 @@
+         (uint64_t)stats.completed * 1000u * kMicrosPerSecond / stats.elapsed_us;
+     const uint32_t mean_render_us = stats.rendered == 0 ? 0 : stats.render_total_us / stats.rendered;
+     const uint32_t mean_transfer_us = stats.completed == 0 ? 0 : stats.transfer_total_us / stats.completed;
+-    printf("renderlab result=%s restoring=%u elapsed_us=%" PRIu32
++    printf("renderlab result=%s restoring=%u elapsed_us=%" PRIu64
+            " rendered=%" PRIu32 " spi_completed=%" PRIu32 " spi_fps=%" PRIu32 ".%03" PRIu32
+            " render_mean_us=%" PRIu32 " render_max_us=%" PRIu32
+            " spi_mean_us=%" PRIu32 " spi_max_us=%" PRIu32
+            " missed_slots=%" PRIu32 " late_transfers=%" PRIu32
+            " source=%s seed=%u palette=%u request_us=%" PRId64 " start_us=%" PRId64
+            " first_spi_us=%" PRId64 " first_slot=%" PRIu32 " first_frame_crc32=%08" PRIx32
+-           " menu_opened=%u menu_restored=%u\n",
++           " menu_opened=%u menu_restored=%u",
+            result_name(stats.result), (unsigned)(current == kRestoring),
+            stats.elapsed_us, stats.rendered, stats.completed, fps_milli / 1000, fps_milli % 1000,
+            mean_render_us, stats.render_max_us, mean_transfer_us, stats.transfer_max_us,
+@@ -476,6 +612,12 @@
+            stats.start_us, stats.first_spi_us, stats.first_slot,
+            stats.completed ? stats.first_frame_crc32 : 0,
+            (unsigned)stats.opened_menu, (unsigned)stats.restored_menu);
++    if (stats.request.source == kTerraceSource) {
++        printf(" transfer_ms=%" PRIu32 " quality_min=%u quality_last=%u target_floor_fps=%u quality_changes=%u",
++               stats.request.transfer_ms, (unsigned)stats.quality_min, (unsigned)stats.quality_last,
++               (unsigned)stats.target_floor_fps, (unsigned)stats.quality_changes);
++    }
++    putchar('\n');
+ }
+ 
+ static int command(int argc, char **argv)
+--- a/main/home_radio.c
++++ b/main/home_radio.c
+@@ -3,6 +3,8 @@
+ #include "home_protocol.h"
+ #include "home_wifi.h"
+ #include "render_lab.h"
++#include "terrace_wire.h"
++#include "fpga_tx.h"
+ 
+ #include <stdio.h>
+ #include <string.h>
+@@ -11,6 +13,8 @@
+ #include "cJSON.h"
+ #include "esp_event.h"
+ #include "esp_http_client.h"
++#include "esp_log.h"
++#include "esp_timer.h"
+ #include "esp_netif.h"
+ #include "esp_netif_sntp.h"
+ #include "esp_wifi.h"
+@@ -46,6 +50,7 @@
+ static bool ble_initialized;
+ static uint8_t ble_addr_type, ble_count;
+ static SemaphoreHandle_t ble_synced, ble_finished;
++static TaskHandle_t radio_worker;
+ 
+ static bool get_request(uint8_t *seq, uint8_t *op) {
+     const TickType_t now = xTaskGetTickCount();
+@@ -59,12 +64,18 @@
+ 
+ void home_receive(uint8_t seq, uint8_t op) {
+     const TickType_t now = xTaskGetTickCount();
++    const bool fast = op == CH_GET_CAPABILITIES || (op & LT_DATA) ||
++                      (op >= LT_BEGIN && op <= LT_ABORT) ||
++                      (op >= LT_SAVE_FIRST && op <= LT_SAVE_LAST);
+     portENTER_CRITICAL(&lock);
++    const TaskHandle_t wake = fast && (!seen || seq != requested_sequence || op != requested_op)
++                              ? radio_worker : NULL;
+     requested_sequence = seq;
+     requested_op = op;
+     last_seen = now;
+     seen = true;
+     portEXIT_CRITICAL(&lock);
++    if (wake) xTaskNotifyGive(wake);
+ }
+ 
+ bool home_status(uint8_t status[4]) {
+@@ -299,9 +310,18 @@
+     bool home_ok = false, was_active = false;
+     uint8_t sequence = 0, last_op = 0, reply = CH_WAIT, states = 0;
+     CartDemoUpload demo = {0};
++    LtUpload terrace = {0};
++    int64_t transfer_started_us = 0;
++    uint32_t transfer_ms = 0;
+ 
++    portENTER_CRITICAL(&lock);
++    radio_worker = xTaskGetCurrentTaskHandle();
++    portEXIT_CRITICAL(&lock);
++
+     while (true) {
+-        vTaskDelay(pdMS_TO_TICKS(100));
++        // New cartridge commands wake the worker. The timeout maintains
++        // Wi-Fi and the mailbox lease when the cartridge is idle.
++        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+         struct home_wifi_profile profile;
+         const uint32_t revision = home_wifi_get_profile(&profile);
+         const bool configured = profile.ssid[0] != '\0';
+@@ -309,6 +329,8 @@
+         if (!get_request(&seq, &op)) {
+             if (was_active) {
+                 cart_demo_reset(&demo);
++                lt_reset_upload(&terrace);
++                render_lab_terrace_disconnect();
+                 if (ntp_running) esp_netif_sntp_deinit();
+                 ntp_running = home_ok = was_active = false;
+                 try_at = probe_at = 0;
+@@ -357,6 +379,7 @@
+             }
+         }
+ 
++        bool wake_reply = false;
+         if (!op) {
+             last_op = reply = 0;
+         } else if ((!last_op || seq != sequence) && request_pending(seq, op)) {
+@@ -371,11 +394,34 @@
+                 reply = CH_SDK_VALUE_BASE | CH_SDK_API_VERSION;
+                 break;
+             case CH_GET_CAPABILITIES:
+-                reply = CH_SDK_VALUE_BASE | CH_CAP_WIFI_STATUS | CH_CAP_BLE_SCAN | CH_CAP_CART_DEMO;
++                reply = CH_SDK_VALUE_BASE | CH_CAP_WIFI_STATUS | CH_CAP_BLE_SCAN | CH_CAP_CART_DEMO |
++                        LT_CAP | LT_CAP_PREFETCH;
++                wake_reply = true;
+                 break;
+             default: {
+-                CartDemoScene scene;
++                if (op == LT_STATUS || op == LT_ACK_SAVE || (op >= LT_SAVE_FIRST && op <= LT_SAVE_LAST)) {
++                    reply = render_lab_terrace_reply(op);
++                    wake_reply = true;
++                    break;
++                }
++                LtLevel level;
+                 const uint32_t now_ms = (uint32_t)now * portTICK_PERIOD_MS;
++                const enum LtWireResult terrace_result = lt_receive(&terrace, op, now_ms, &level);
++                if (terrace_result != LtUnhandled) {
++                    if (op == LT_BEGIN) {
++                        render_lab_terrace_disconnect();
++                        transfer_started_us = esp_timer_get_time();
++                    }
++                    if (op == LT_COMMIT && terrace_result == LtAccepted) {
++                        transfer_ms = (esp_timer_get_time() - transfer_started_us) / 1000;
++                        ESP_LOGI("terrace", "Cartridge scene prepared in %lu ms", (unsigned long)transfer_ms);
++                    }
++                    reply = terrace_result == LtAccepted ||
++                            (terrace_result == LtStartGame && render_lab_request_terrace(&level, transfer_ms)) ? CH_OK : CH_FAILED;
++                    wake_reply = true;
++                    break;
++                }
++                CartDemoScene scene;
+                 switch (cart_demo_receive(&demo, op, now_ms, &scene)) {
+                 case kCartDemoUnhandled:
+                     reply = handle_home(seq, op, home_ok, &states);
+@@ -406,6 +452,7 @@
+         snapshot[2] = flags;
+         snapshot[3] = states;
+         portEXIT_CRITICAL(&lock);
++        if (wake_reply) FPGA_Tx_RequestHomeStatus();
+     }
+ }
+ 
+--- a/main/fpga_rx.c
++++ b/main/fpga_rx.c
+@@ -106,7 +106,14 @@
+             portMAX_DELAY
+         );
+ 
+-        const int32_t ByteCount = uart_read_bytes(UART_NUM_1, pRxBuffer, sizeof(RxBuffer), pdMS_TO_TICKS(10));
++        // Wait for the first byte, then drain the current UART burst without
++        // waiting for the full buffer or the next FreeRTOS tick.
++        int32_t ByteCount = uart_read_bytes(UART_NUM_1, pRxBuffer, 1, pdMS_TO_TICKS(10));
++        if (ByteCount == 1)
++        {
++            const int32_t remaining = uart_read_bytes(UART_NUM_1, pRxBuffer + 1, sizeof(RxBuffer) - 1, 0);
++            if (remaining > 0) ByteCount += remaining;
++        }
+ 
+         if (ByteCount > 0)
+         {

@@ -1,0 +1,222 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 9a792de..dd6d437 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -17,3 +17,4 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/home_ca.pem")
+ endif()
+ 
+ target_sources(${COMPONENT_LIB} PRIVATE "render_lab.c" "render_lab_scene.c")
++target_sources(${COMPONENT_LIB} PRIVATE "cart_demo.c")
+diff --git a/main/cart_demo.c b/main/cart_demo.c
+new file mode 100644
+index 0000000..5f82b44
+--- /dev/null
++++ b/main/cart_demo.c
+@@ -0,0 +1,77 @@
++#include "cart_demo.h"
++
++#include <stddef.h>
++
++enum {
++    kBegin = 0x60,
++    kCommit = 0x61,
++    kLaunch = 0x62,
++    kNibbleBase = 0x70,
++    kNibbleMask = 0x0f,
++    kTransferTimeoutMs = 3000,
++};
++
++static uint8_t crc8(const uint8_t *bytes, size_t length)
++{
++    uint8_t crc = 0;
++    for (size_t i = 0; i < length; ++i) {
++        crc ^= bytes[i];
++        for (unsigned bit = 0; bit < 8; ++bit) {
++            crc = (uint8_t)((crc << 1) ^ (crc & 0x80 ? 0x07 : 0));
++        }
++    }
++    return crc;
++}
++
++static bool unpack(const uint8_t descriptor[7], CartDemoScene *scene)
++{
++    const uint16_t seed = (uint16_t)(descriptor[3] | (descriptor[4] << 8));
++    const uint8_t palette = descriptor[5];
++    if (descriptor[0] != 'O' || descriptor[1] != 'R' || descriptor[2] != 1 ||
++        seed == 0 || palette > 2 || crc8(descriptor, 6) != descriptor[6]) {
++        return false;
++    }
++    *scene = (CartDemoScene){ .seed = seed, .palette = palette };
++    return true;
++}
++
++void cart_demo_reset(CartDemoUpload *upload)
++{
++    *upload = (CartDemoUpload){0};
++}
++
++CartDemoResult cart_demo_receive(CartDemoUpload *upload, uint8_t op, uint32_t now_ms,
++                                 CartDemoScene *scene)
++{
++    if (now_ms - upload->last_ms >= kTransferTimeoutMs) cart_demo_reset(upload);
++    if (op == kBegin) {
++        *upload = (CartDemoUpload){ .last_ms = now_ms, .receiving = true };
++        return kCartDemoAccepted;
++    }
++    if ((op & ~kNibbleMask) == kNibbleBase) {
++        if (upload->receiving && upload->nibbles < 2 * sizeof(upload->descriptor)) {
++            const unsigned shift = upload->nibbles % 2 * 4;
++            upload->descriptor[upload->nibbles / 2] |= (op & kNibbleMask) << shift;
++            ++upload->nibbles;
++            upload->last_ms = now_ms;
++            return kCartDemoAccepted;
++        }
++    } else if (op == kCommit) {
++        if (upload->receiving && upload->nibbles == 2 * sizeof(upload->descriptor) &&
++            unpack(upload->descriptor, scene)) {
++            upload->receiving = false;
++            upload->prepared = true;
++            upload->last_ms = now_ms;
++            return kCartDemoAccepted;
++        }
++    } else if (op == kLaunch) {
++        if (upload->prepared && unpack(upload->descriptor, scene)) {
++            cart_demo_reset(upload);
++            return kCartDemoLaunch;
++        }
++    } else {
++        return kCartDemoUnhandled;
++    }
++    cart_demo_reset(upload);
++    return kCartDemoRejected;
++}
+diff --git a/main/cart_demo.h b/main/cart_demo.h
+new file mode 100644
+index 0000000..b30accb
+--- /dev/null
++++ b/main/cart_demo.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct {
++    uint16_t seed;
++    uint8_t palette;
++} CartDemoScene;
++
++typedef struct {
++    uint8_t descriptor[7];
++    uint8_t nibbles;
++    uint32_t last_ms;
++    bool receiving;
++    bool prepared;
++} CartDemoUpload;
++
++typedef enum {
++    kCartDemoUnhandled,
++    kCartDemoAccepted,
++    kCartDemoRejected,
++    kCartDemoLaunch,
++} CartDemoResult;
++
++void cart_demo_reset(CartDemoUpload *upload);
++CartDemoResult cart_demo_receive(CartDemoUpload *upload, uint8_t op, uint32_t now_ms,
++                                 CartDemoScene *scene);
+diff --git a/main/home_protocol.h b/main/home_protocol.h
+index 2905a0d..d9ecbf5 100644
+--- a/main/home_protocol.h
++++ b/main/home_protocol.h
+@@ -31,7 +31,8 @@ enum {
+ enum {
+     CH_SDK_API_VERSION = 1,
+     CH_CAP_WIFI_STATUS = 1,
+-    CH_CAP_BLE_SCAN = 2
++    CH_CAP_BLE_SCAN = 2,
++    CH_CAP_CART_DEMO = 4
+ };
+ 
+ enum {
+diff --git a/main/home_radio.c b/main/home_radio.c
+index 688a400..7218a44 100644
+--- a/main/home_radio.c
++++ b/main/home_radio.c
+@@ -1,6 +1,8 @@
+ #include "home_radio.h"
++#include "cart_demo.h"
+ #include "home_protocol.h"
+ #include "home_wifi.h"
++#include "render_lab.h"
+ 
+ #include <stdio.h>
+ #include <string.h>
+@@ -296,6 +298,7 @@ static void radio_task(void *arg) {
+     TickType_t try_at = 0, probe_at = 0;
+     bool home_ok = false, was_active = false;
+     uint8_t sequence = 0, last_op = 0, reply = CH_WAIT, states = 0;
++    CartDemoUpload demo = {0};
+ 
+     while (true) {
+         vTaskDelay(pdMS_TO_TICKS(100));
+@@ -305,6 +308,7 @@ static void radio_task(void *arg) {
+         uint8_t seq, op;
+         if (!get_request(&seq, &op)) {
+             if (was_active) {
++                cart_demo_reset(&demo);
+                 if (ntp_running) esp_netif_sntp_deinit();
+                 ntp_running = home_ok = was_active = false;
+                 try_at = probe_at = 0;
+@@ -367,12 +371,28 @@ static void radio_task(void *arg) {
+                 reply = CH_SDK_VALUE_BASE | CH_SDK_API_VERSION;
+                 break;
+             case CH_GET_CAPABILITIES:
+-                reply = CH_SDK_VALUE_BASE | CH_CAP_WIFI_STATUS | CH_CAP_BLE_SCAN;
++                reply = CH_SDK_VALUE_BASE | CH_CAP_WIFI_STATUS | CH_CAP_BLE_SCAN | CH_CAP_CART_DEMO;
+                 break;
+-            default:
+-                reply = handle_home(seq, op, home_ok, &states);
++            default: {
++                CartDemoScene scene;
++                const uint32_t now_ms = (uint32_t)now * portTICK_PERIOD_MS;
++                switch (cart_demo_receive(&demo, op, now_ms, &scene)) {
++                case kCartDemoUnhandled:
++                    reply = handle_home(seq, op, home_ok, &states);
++                    break;
++                case kCartDemoAccepted:
++                    reply = CH_OK;
++                    break;
++                case kCartDemoLaunch:
++                    reply = render_lab_request_cartridge_scene(scene.seed, scene.palette) ? CH_OK : CH_FAILED;
++                    break;
++                case kCartDemoRejected:
++                    reply = CH_FAILED;
++                    break;
++                }
+                 break;
+             }
++            }
+         }
+ 
+         const bool connected = configured && wifi_link(&ap);
+diff --git a/main/pwrmgr.c b/main/pwrmgr.c
+index 46876b1..c068cd1 100644
+--- a/main/pwrmgr.c
++++ b/main/pwrmgr.c
+@@ -11,6 +11,7 @@
+ #include "fpga_rx.h"
+ #include "fpga_tx.h"
+ #include "home_radio.h"
++#include "render_lab.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "osd.h"
+@@ -67,7 +68,7 @@ void PwrMgr_Task(void *arg)
+     {
+         if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY))
+         {
+-            if (home_radio_holds_power())
++            if (home_radio_holds_power() || render_lab_cartridge_active())
+             {
+                 // Wi-Fi and Bluetooth need to stop before manual light sleep.
+                 (void)xTimerStart(IdleSystemTimer, portMAX_DELAY);

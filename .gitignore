@@ -1,0 +1,8 @@
+/build/
+__pycache__/
+*.pyc
+*.sav
+*.ram
+*.gbc
+*.gb
+*.wasm

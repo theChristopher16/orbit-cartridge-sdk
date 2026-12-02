@@ -1,0 +1,677 @@
+diff --git a/dependencies.lock b/dependencies.lock
+index 275d15d..77b691e 100644
+--- a/dependencies.lock
++++ b/dependencies.lock
+@@ -2,7 +2,7 @@ dependencies:
+   idf:
+     source:
+       type: idf
+-    version: 5.3.0
++    version: 5.3.4
+   lvgl/lvgl:
+     component_hash: d7c1ac037ae6e85d94897f807d6e7ba0946a83e720074fc95a4f6241da9f9f53
+     dependencies: []
+diff --git a/home_partitions.csv b/home_partitions.csv
+new file mode 100644
+index 0000000..1044406
+--- /dev/null
++++ b/home_partitions.csv
+@@ -0,0 +1,4 @@
++# Name, Type, SubType, Offset, Size, Flags
++nvs, data, nvs, 0x9000, 0x6000,
++phy_init, data, phy, 0xf000, 0x1000,
++factory, app, factory, 0x10000, 0x300000,
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 134f63c..7b8ab4d 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -2,10 +2,15 @@ cmake_minimum_required(VERSION 3.22)
+ 
+ idf_component_register(
+     SRCS
+-        "main.c" "gfx.c" "fpga_tx.c" "fpga_rx.c" "fpga_common.c" "pwrmgr.c"
++        "main.c" "gfx.c" "fpga_tx.c" "fpga_rx.c" "fpga_common.c" "pwrmgr.c" "home_radio.c"
+     INCLUDE_DIRS "."
+     REQUIRES
+         images esp_driver_uart esp_driver_spi esp_driver_gpio nvs_flash fatfs
+         common battery button osd menu_mgr settings mutex
+-        console crc
++        console crc esp_event esp_netif esp_wifi esp_http_client json bt
+ )
++
++if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/home_ca.pem")
++    target_add_binary_data(${COMPONENT_LIB} "home_ca.pem" TEXT)
++    target_compile_definitions(${COMPONENT_LIB} PRIVATE CHROMATIC_HOME_CA=1)
++endif()
+diff --git a/main/fpga_rx.c b/main/fpga_rx.c
+index 429026f..e3ec8a0 100644
+--- a/main/fpga_rx.c
++++ b/main/fpga_rx.c
+@@ -10,6 +10,8 @@
+ #include "esp_log.h"
+ #include "fpga_common.h"
+ #include "fpga_tx.h"
++#include "home_protocol.h"
++#include "home_radio.h"
+ #include "frameblend.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+@@ -276,6 +278,13 @@ static void ProcessMessage(const RxMsg_t *const pMsg)
+         return;
+     }
+ 
++    if (pMsg->Header == kSysMgmtConsts_HeaderV2Marker &&
++        pMsg->Addr == CH_UART_REQUEST && pMsg->Len == 2)
++    {
++        home_receive(pMsg->Payload[0], pMsg->Payload[1]);
++        return;
++    }
++
+     // Valid message reconstructed, process the message
+     float result;
+     uint16_t rxdata;
+diff --git a/main/fpga_tx.c b/main/fpga_tx.c
+index 31fbc20..26cc053 100644
+--- a/main/fpga_tx.c
++++ b/main/fpga_tx.c
+@@ -10,6 +10,8 @@
+ #include "esp_err.h"
+ #include "esp_log.h"
+ #include "fpga_common.h"
++#include "home_protocol.h"
++#include "home_radio.h"
+ #include "frameblend.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+@@ -65,6 +67,7 @@ typedef enum {
+     // Keep this in sync with FPGA system_monitor.sv rx_address == 7'hE.
+     kTxCmd_GBCColorTemp     = 0xE,
+ 
++    kTxCmd_HomeStatus = CH_UART_STATUS,
+     kNumTxCmds,
+ } TxIDs_t;
+ 
+@@ -201,6 +204,12 @@ void FPGA_TxTask(void *arg)
+             (void) uart_write_bytes(UART_NUM_1, TxBuffer, Size);
+         }
+ 
++        uint8_t home[4];
++        if (!FPGA_IsProtoV1() && home_status(home))
++        {
++            const size_t size = SetupTxBuffer(TxBuffer, kTxCmd_HomeStatus, sizeof(home), home);
++            (void)uart_write_bytes(UART_NUM_1, TxBuffer, size);
++        }
+         memset(TxBuffer, 0x0, sizeof(TxBuffer));
+     }
+ 
+diff --git a/main/home_config.example.h b/main/home_config.example.h
+new file mode 100644
+index 0000000..c973dae
+--- /dev/null
++++ b/main/home_config.example.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++/* Copy to main/home_config.h in your ModRetro MCU checkout and edit locally.
++ * The examples leave Wi-Fi and Home Assistant disabled. */
++static const struct wifi_profile wifi_profiles[] = {
++    { "", "" }, /* Home SSID and WPA2/WPA3 password */
++    { "", "" }, /* Optional travel hotspot SSID and password */
++};
++
++static const uint8_t home_bssids[][6] = {
++    {0, 0, 0, 0, 0, 0}, /* Replace with a trusted 2.4 GHz AP's BSSID */
++};
++
++#define HOME_URL ""    /* https://ha.example.com:8123, without a trailing slash */
++#define HOME_TOKEN ""  /* Home Assistant long-lived access token */
++#define HOME_NTP "time.cloudflare.com"
++
++static const char *const entities[CH_DEVICE_COUNT] = {
++    "light.desk_lamp",
++    "light.room_light",
++    "switch.fan",
++};
+diff --git a/main/home_protocol.h b/main/home_protocol.h
+new file mode 100644
+index 0000000..2905a0d
+--- /dev/null
++++ b/main/home_protocol.h
+@@ -0,0 +1,44 @@
++#ifndef CHROMATIC_HOME_PROTOCOL_H
++#define CHROMATIC_HOME_PROTOCOL_H
++
++/* The Game Boy mailbox is only exposed after writing C7, 39 to FF60.
++ * UART addresses are assigned by the target firmware. */
++#define CH_SIGNATURE 0xC3
++#define CH_UNLOCK_1  0xC7
++#define CH_UNLOCK_2  0x39
++
++enum {
++    CH_IDLE = 0,
++    CH_REFRESH = 1,
++    CH_BLE_SCAN = 2,
++    CH_GET_API_VERSION = 3,
++    CH_GET_CAPABILITIES = 4,
++    CH_OFF_BASE = 0x10,
++    CH_ON_BASE = 0x20,
++    CH_DEVICE_COUNT = 3
++};
++
++enum {
++    CH_WAIT = 0,
++    CH_OK = 1,
++    CH_DENIED = 2,
++    CH_FAILED = 3,
++    CH_SDK_VALUE_BASE = 0x40,
++    CH_SDK_VALUE_MASK = 0x3F,
++    CH_BLE_COUNT_BASE = 0x80
++};
++
++enum {
++    CH_SDK_API_VERSION = 1,
++    CH_CAP_WIFI_STATUS = 1,
++    CH_CAP_BLE_SCAN = 2
++};
++
++enum {
++    CH_WIFI = 1,
++    CH_HOME = 2,
++    CH_CONFIGURED = 4,
++    CH_BLE_READY = 8
++};
++
++#endif
+diff --git a/main/home_radio.c b/main/home_radio.c
+new file mode 100644
+index 0000000..9430d44
+--- /dev/null
++++ b/main/home_radio.c
+@@ -0,0 +1,397 @@
++#include "home_radio.h"
++#include "home_protocol.h"
++
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++#include "cJSON.h"
++#include "esp_event.h"
++#include "esp_http_client.h"
++#include "esp_netif.h"
++#include "esp_netif_sntp.h"
++#include "esp_wifi.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "freertos/task.h"
++#include "host/ble_gap.h"
++#include "host/ble_hs.h"
++#include "nimble/nimble_port.h"
++#include "nimble/nimble_port_freertos.h"
++
++struct wifi_profile { const char *ssid, *password; };
++
++#if __has_include("home_config.h")
++#include "home_config.h"
++#else
++#include "home_config.example.h"
++#endif
++
++#ifdef CHROMATIC_HOME_CA
++extern const char ha_ca[] asm("_binary_home_ca_pem_start");
++#else
++static const char ha_ca[] = "";
++#endif
++
++#define HEARTBEAT_MS 600
++
++static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
++static TickType_t last_seen;
++static bool seen, radio_awake;
++static uint8_t requested_sequence, requested_op;
++static uint8_t snapshot[4];
++static esp_netif_t *station;
++static bool wifi_running, ntp_running;
++static bool ble_initialized;
++static uint8_t ble_addr_type, ble_count;
++static SemaphoreHandle_t ble_synced, ble_finished;
++
++static bool get_request(uint8_t *seq, uint8_t *op) {
++    const TickType_t now = xTaskGetTickCount();
++    portENTER_CRITICAL(&lock);
++    const bool active = seen && now - last_seen < pdMS_TO_TICKS(HEARTBEAT_MS);
++    *seq = requested_sequence;
++    *op = requested_op;
++    portEXIT_CRITICAL(&lock);
++    return active;
++}
++
++void home_receive(uint8_t seq, uint8_t op) {
++    const TickType_t now = xTaskGetTickCount();
++    portENTER_CRITICAL(&lock);
++    requested_sequence = seq;
++    requested_op = op;
++    last_seen = now;
++    seen = true;
++    portEXIT_CRITICAL(&lock);
++}
++
++bool home_status(uint8_t status[4]) {
++    const TickType_t now = xTaskGetTickCount();
++    portENTER_CRITICAL(&lock);
++    const bool active = seen && now - last_seen < pdMS_TO_TICKS(HEARTBEAT_MS);
++    memcpy(status, snapshot, sizeof(snapshot));
++    if (status[0] != requested_sequence) status[1] = CH_WAIT;
++    portEXIT_CRITICAL(&lock);
++    return active;
++}
++
++bool home_radio_holds_power(void) {
++    portENTER_CRITICAL(&lock);
++    bool awake = radio_awake;
++    portEXIT_CRITICAL(&lock);
++    return awake;
++}
++
++static void hold_power(bool awake) {
++    portENTER_CRITICAL(&lock);
++    radio_awake = awake;
++    portEXIT_CRITICAL(&lock);
++}
++
++static bool wifi_link(wifi_ap_record_t *ap) {
++    esp_netif_ip_info_t info;
++    return wifi_running && esp_wifi_sta_get_ap_info(ap) == ESP_OK &&
++           esp_netif_get_ip_info(station, &info) == ESP_OK && info.ip.addr != 0;
++}
++
++static bool trusted_ap(void) {
++    wifi_ap_record_t ap;
++    const uint8_t zero[6] = {0};
++    if (!wifi_link(&ap)) return false;
++    for (size_t i = 0; i < ARRAY_SIZE(home_bssids); ++i) {
++        if (memcmp(home_bssids[i], zero, sizeof(zero)) &&
++            !memcmp(ap.bssid, home_bssids[i], sizeof(ap.bssid))) return true;
++    }
++    return false;
++}
++
++static bool profile_valid(const struct wifi_profile *profile) {
++    size_t ssid = strlen(profile->ssid), password = strlen(profile->password);
++    return ssid > 0 && ssid <= 32 && password >= 8 && password <= 63;
++}
++
++static bool ha_configured(void) {
++    return ha_ca[0] && HOME_TOKEN[0] && !strncmp(HOME_URL, "https://", 8);
++}
++
++static bool init_wifi(void) {
++    if (esp_netif_init() != ESP_OK || esp_event_loop_create_default() != ESP_OK) return false;
++    station = esp_netif_create_default_wifi_sta();
++    if (!station) return false;
++    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
++    return esp_wifi_init(&init) == ESP_OK && esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK &&
++           esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK;
++}
++
++static void connect_profile(const struct wifi_profile *profile) {
++    wifi_config_t cfg = {
++        .sta = {
++            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
++            .scan_method = WIFI_ALL_CHANNEL_SCAN,
++            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
++            .pmf_cfg = { .capable = true },
++        }
++    };
++
++    esp_wifi_disconnect();
++    memcpy(cfg.sta.ssid, profile->ssid, strlen(profile->ssid));
++    memcpy(cfg.sta.password, profile->password, strlen(profile->password));
++    if (esp_wifi_set_config(WIFI_IF_STA, &cfg) == ESP_OK) esp_wifi_connect();
++}
++
++static bool request_pending(uint8_t seq, uint8_t op) {
++    uint8_t current_seq, current_op;
++    return get_request(&current_seq, &current_op) && current_seq == seq && current_op == op;
++}
++
++static bool ha_request(const char *path, const char *data, char *body, int capacity,
++                       uint8_t seq, uint8_t op) {
++    if (!ha_configured() || !trusted_ap() || time(NULL) < 1700000000) return false;
++    char url[256];
++    const int url_len = snprintf(url, sizeof(url), "%s%s", HOME_URL, path);
++    if (url_len < 0 || (size_t)url_len >= sizeof(url)) return false;
++    const esp_http_client_config_t cfg = {
++        .url = url,
++        .cert_pem = ha_ca,
++        .disable_auto_redirect = true,
++        .timeout_ms = 1600,
++        .method = data ? HTTP_METHOD_POST : HTTP_METHOD_GET,
++        .buffer_size = 1024,
++    };
++
++    esp_http_client_handle_t client = esp_http_client_init(&cfg);
++    if (!client) return false;
++
++    static const char auth[] = "Bearer " HOME_TOKEN;
++    const int len = data ? strlen(data) : 0;
++    bool ok = false;
++    if (esp_http_client_set_header(client, "Authorization", auth) != ESP_OK) goto done;
++    if (data && esp_http_client_set_header(client, "Content-Type", "application/json") != ESP_OK) goto done;
++
++    // open() writes request headers. Recheck before doing that, and again
++    // before writing the service-call body if the cart reset while connecting.
++    if (data && (!request_pending(seq, op) || !trusted_ap())) goto done;
++    if (esp_http_client_open(client, len) != ESP_OK) goto done;
++    if (data && (!request_pending(seq, op) || !trusted_ap() ||
++        esp_http_client_write(client, data, len) != len)) goto done;
++    if (esp_http_client_fetch_headers(client) < 0 && !esp_http_client_is_chunked_response(client)) goto done;
++    int code = esp_http_client_get_status_code(client);
++    if (code != 200 && code != 201) goto done;
++
++    if (body) {
++        int n = esp_http_client_read_response(client, body, capacity - 1);
++        if (n <= 0 || !esp_http_client_is_complete_data_received(client)) goto done;
++        body[n] = 0;
++    }
++    ok = true;
++done:
++    esp_http_client_cleanup(client);
++    return ok;
++}
++
++static const char *entity_domain(const char *id) {
++    const char *name;
++    const char *domain;
++    if (!strncmp(id, "light.", 6)) { domain = "light"; name = id + 6; }
++    else if (!strncmp(id, "switch.", 7)) { domain = "switch"; name = id + 7; }
++    else if (!strncmp(id, "fan.", 4)) { domain = "fan"; name = id + 4; }
++    else return NULL;
++    if (!*name || strlen(id) > 64) return NULL;
++    for (; *name; ++name) {
++        if (!((*name >= 'a' && *name <= 'z') || (*name >= '0' && *name <= '9') || *name == '_')) {
++            return NULL;
++        }
++    }
++    return domain;
++}
++
++static bool read_state(uint8_t slot, uint8_t *states) {
++    static char body[2048];
++    char path[100];
++    *states &= ~((1u << slot) | (8u << slot));
++    if (!entity_domain(entities[slot])) return false;
++    snprintf(path, sizeof(path), "/api/states/%s", entities[slot]);
++    if (!ha_request(path, NULL, body, sizeof(body), 0, 0)) return false;
++    cJSON *root = cJSON_Parse(body);
++    const cJSON *state = cJSON_GetObjectItemCaseSensitive(root, "state");
++    const bool on = cJSON_IsString(state) && !strcmp(state->valuestring, "on");
++    const bool known = on || (cJSON_IsString(state) && !strcmp(state->valuestring, "off"));
++    if (known) *states |= (8u << slot) | (on ? 1u << slot : 0);
++    cJSON_Delete(root);
++    return known;
++}
++
++static uint8_t handle_home(uint8_t seq, uint8_t op, bool home_ok, uint8_t *states) {
++    if (!home_ok || !trusted_ap()) return CH_DENIED;
++    if (op == CH_REFRESH) {
++        bool any = false;
++        for (uint8_t i = 0; i < CH_DEVICE_COUNT && request_pending(seq, op); ++i) {
++            any |= read_state(i, states);
++        }
++        return any ? CH_OK : CH_FAILED;
++    }
++    const bool on = op >= CH_ON_BASE;
++    const uint8_t slot = op - (on ? CH_ON_BASE : CH_OFF_BASE);
++    if (slot >= CH_DEVICE_COUNT) return CH_DENIED;
++    const char *domain = entity_domain(entities[slot]);
++    if (!domain) return CH_DENIED;
++
++    char path[64], data[96];
++    snprintf(path, sizeof(path), "/api/services/%s/turn_%s", domain, on ? "on" : "off");
++    snprintf(data, sizeof(data), "{\"entity_id\":\"%s\"}", entities[slot]);
++    if (!ha_request(path, data, NULL, 0, seq, op)) {
++        *states &= ~(8u << slot);
++        return CH_FAILED;
++    }
++    read_state(slot, states);
++    return CH_OK;
++}
++
++static void ble_host_task(void *arg) {
++    (void)arg;
++    nimble_port_run();
++    nimble_port_freertos_deinit();
++}
++
++static void ble_sync(void) {
++    if (!ble_hs_id_infer_auto(0, &ble_addr_type)) xSemaphoreGive(ble_synced);
++}
++
++static int ble_event(struct ble_gap_event *event, void *arg) {
++    (void)arg;
++    if (event->type == BLE_GAP_EVENT_DISC && ble_count < 127) ++ble_count;
++    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) xSemaphoreGive(ble_finished);
++    return 0;
++}
++
++static uint8_t scan_ble(void) {
++    if (!ble_initialized) {
++        if (nimble_port_init() != ESP_OK) return CH_FAILED;
++        ble_initialized = true;
++        ble_hs_cfg.sync_cb = ble_sync;
++        nimble_port_freertos_init(ble_host_task);
++    }
++    if (xSemaphoreTake(ble_synced, pdMS_TO_TICKS(2000)) != pdTRUE) return CH_FAILED;
++    xSemaphoreGive(ble_synced);
++    xSemaphoreTake(ble_finished, 0);
++    ble_count = 0;
++    const struct ble_gap_disc_params params = {
++        .passive = 1, .filter_duplicates = 1, .itvl = 0x80, .window = 0x40,
++    };
++    if (ble_gap_disc(ble_addr_type, 3000, &params, ble_event, NULL)) return CH_FAILED;
++    if (xSemaphoreTake(ble_finished, pdMS_TO_TICKS(4000)) != pdTRUE) {
++        ble_gap_disc_cancel();
++        return CH_FAILED;
++    }
++    return CH_BLE_COUNT_BASE + ble_count;
++}
++
++static void stop_ble(void) {
++    if (ble_initialized && nimble_port_stop() == 0) {
++        nimble_port_deinit();
++        ble_initialized = false;
++        xSemaphoreTake(ble_synced, 0);
++    }
++}
++
++static void radio_task(void *arg) {
++    (void)arg;
++    bool configured = false;
++    for (size_t i = 0; i < ARRAY_SIZE(wifi_profiles); ++i) configured |= profile_valid(&wifi_profiles[i]);
++
++    bool wifi_ready = false, wifi_init_tried = false;
++    size_t profile = 0;
++    TickType_t try_at = 0, probe_at = 0;
++    bool home_ok = false, was_active = false;
++    uint8_t sequence = 0, last_op = 0, reply = CH_WAIT, states = 0;
++
++    while (true) {
++        vTaskDelay(pdMS_TO_TICKS(100));
++        uint8_t seq, op;
++        if (!get_request(&seq, &op)) {
++            if (was_active) {
++                if (ntp_running) esp_netif_sntp_deinit();
++                ntp_running = home_ok = was_active = false;
++                try_at = probe_at = 0;
++                profile = states = last_op = reply = 0;
++            }
++            if (wifi_running && esp_wifi_stop() == ESP_OK) wifi_running = false;
++            stop_ble();
++            hold_power(wifi_running || ble_initialized);
++            continue;
++        }
++        was_active = true;
++        hold_power(true);
++        const TickType_t now = xTaskGetTickCount();
++        if (configured && !wifi_init_tried) {
++            wifi_init_tried = true;
++            wifi_ready = init_wifi();
++        }
++        if (wifi_ready && !wifi_running) wifi_running = esp_wifi_start() == ESP_OK;
++        wifi_ap_record_t ap;
++        const bool linked = wifi_link(&ap);
++        if (wifi_running && !linked && (try_at == 0 || (int32_t)(now - try_at) >= 0)) {
++            try_at = now + pdMS_TO_TICKS(12000);
++            for (size_t i = 0; i < ARRAY_SIZE(wifi_profiles); ++i) {
++                const struct wifi_profile *candidate = &wifi_profiles[profile++ % ARRAY_SIZE(wifi_profiles)];
++                if (profile_valid(candidate)) { connect_profile(candidate); break; }
++            }
++        }
++
++        if (!linked || !trusted_ap() || !ha_configured()) {
++            home_ok = false;
++            states = 0;
++            probe_at = 0;
++        } else {
++            if (!ntp_running) {
++                esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(HOME_NTP);
++                ntp_running = esp_netif_sntp_init(&cfg) == ESP_OK;
++            }
++            if (probe_at == 0 || (int32_t)(now - probe_at) >= 0) {
++                probe_at = now + pdMS_TO_TICKS(5000);
++                home_ok = ha_request("/api/", NULL, NULL, 0, 0, 0);
++                if (!home_ok) states = 0;
++            }
++        }
++
++        if (!op) {
++            last_op = reply = 0;
++        } else if ((!last_op || seq != sequence) && request_pending(seq, op)) {
++            // Repeated frames with the same sequence keep the lease alive.
++            sequence = seq;
++            last_op = op;
++            switch (op) {
++            case CH_BLE_SCAN:
++                reply = ble_synced && ble_finished ? scan_ble() : CH_FAILED;
++                break;
++            case CH_GET_API_VERSION:
++                reply = CH_SDK_VALUE_BASE | CH_SDK_API_VERSION;
++                break;
++            case CH_GET_CAPABILITIES:
++                reply = CH_SDK_VALUE_BASE | CH_CAP_WIFI_STATUS | CH_CAP_BLE_SCAN;
++                break;
++            default:
++                reply = handle_home(seq, op, home_ok, &states);
++                break;
++            }
++        }
++
++        const bool connected = wifi_link(&ap);
++        if (!trusted_ap()) { home_ok = false; states = 0; }
++        uint8_t flags = (wifi_ready ? CH_CONFIGURED : 0) | (connected ? CH_WIFI : 0) |
++                        (home_ok ? CH_HOME : 0) | (ble_synced && ble_finished ? CH_BLE_READY : 0);
++        portENTER_CRITICAL(&lock);
++        snapshot[0] = sequence;
++        snapshot[1] = reply;
++        snapshot[2] = flags;
++        snapshot[3] = states;
++        portEXIT_CRITICAL(&lock);
++    }
++}
++
++void home_radio_start(void) {
++    ble_synced = xSemaphoreCreateBinary();
++    ble_finished = xSemaphoreCreateBinary();
++    xTaskCreate(radio_task, "home_radio", 8192, NULL, 4, NULL);
++}
+diff --git a/main/home_radio.h b/main/home_radio.h
+new file mode 100644
+index 0000000..a6424ab
+--- /dev/null
++++ b/main/home_radio.h
+@@ -0,0 +1,12 @@
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Addresses assigned by the ModRetro v18.14 cartridge bridge. */
++#define CH_UART_REQUEST 0x0A
++#define CH_UART_STATUS  0x0F
++
++void home_radio_start(void);
++void home_receive(uint8_t sequence, uint8_t command);
++bool home_status(uint8_t status[4]);
++bool home_radio_holds_power(void);
+diff --git a/main/main.c b/main/main.c
+index 01fe261..d395198 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -21,6 +21,7 @@
+ #include "color_correct_usb.h"
+ #include "dpad_ctl.h"
+ #include "fpga_rx.h"
++#include "home_radio.h"
+ #include "fpga_tx.h"
+ #include "frameblend.h"
+ #include "fw.h"
+@@ -232,6 +233,7 @@ void app_main(void)
+ {
+     persist_storage_init();
+     Mutex_Init();
++    home_radio_start();
+ 
+     // Set up the system management UART to/from the FPGA
+     ESP_LOGI(TAG, "Initialize FPGA UART");
+diff --git a/main/pwrmgr.c b/main/pwrmgr.c
+index 439241c..46876b1 100644
+--- a/main/pwrmgr.c
++++ b/main/pwrmgr.c
+@@ -10,6 +10,7 @@
+ #include "fpga_common.h"
+ #include "fpga_rx.h"
+ #include "fpga_tx.h"
++#include "home_radio.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "osd.h"
+@@ -66,6 +67,13 @@ void PwrMgr_Task(void *arg)
+     {
+         if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY))
+         {
++            if (home_radio_holds_power())
++            {
++                // Wi-Fi and Bluetooth need to stop before manual light sleep.
++                (void)xTimerStart(IdleSystemTimer, portMAX_DELAY);
++                continue;
++            }
++
+             // Pause both tasks to ensure that they finish up any work in progress. Since the Sleep task is of higher priority,
+             // the delays below are taken advantage of to permit a context switch.
+             FPGA_Tx_Pause();
+diff --git a/radio.defaults b/radio.defaults
+new file mode 100644
+index 0000000..91eab72
+--- /dev/null
++++ b/radio.defaults
+@@ -0,0 +1,20 @@
++CONFIG_BT_ENABLED=y
++CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
++CONFIG_BT_BLUEDROID_ENABLED=n
++CONFIG_BT_NIMBLE_ENABLED=y
++CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=n
++CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
++CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
++CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
++CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
++CONFIG_PARTITION_TABLE_CUSTOM=y
++CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="home_partitions.csv"
++CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
++CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
++CONFIG_LV_MEM_CUSTOM=y
++CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=5
++CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=12
++CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=12
++CONFIG_ESP_WIFI_IRAM_OPT=n
++CONFIG_ESP_WIFI_RX_IRAM_OPT=n
++CONFIG_MBEDTLS_DYNAMIC_BUFFER=y

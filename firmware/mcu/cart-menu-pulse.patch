@@ -1,0 +1,231 @@
+diff --git a/components/button/button.c b/components/button/button.c
+index 0f62a1c..166a40d 100644
+--- a/components/button/button.c
++++ b/components/button/button.c
+@@ -167,7 +167,13 @@ uint16_t Button_GetPokedInputs(void)
+     ButtonBits_t Input = 0;
+     if (_PokedInputsHandle != NULL)
+     {
+-        xQueueReceive(_PokedInputsHandle, &Input, 0);
++        // The transmit event bit can merge multiple enqueues while the
++        // Menu pulse reserves the FPGA's single synthetic-button register.
++        if (xQueueReceive(_PokedInputsHandle, &Input, 0) == pdPASS &&
++            uxQueueMessagesWaiting(_PokedInputsHandle) > 0 && _PokeHandler != NULL)
++        {
++            _PokeHandler();
++        }
+     }
+     return (uint16_t) Input;
+ }
+diff --git a/main/fpga_tx.c b/main/fpga_tx.c
+index 26cc053..1cc8d1b 100644
+--- a/main/fpga_tx.c
++++ b/main/fpga_tx.c
+@@ -2,6 +2,7 @@
+ 
+ #include "battery.h"
+ #include "brightness.h"
++#include "button.h"
+ #include "color_correct_lcd.h"
+ #include "color_correct_usb.h"
+ #include "crc8_sae_j1850.h"
+@@ -50,6 +51,8 @@ typedef enum {
+     kTxFlag_RequestBGPD      = (1 << kFlag_RequestBGPD),
+ 
+     kTxFlag_AllFlags         = ((1 << kNumFlags) - 1),
++    kTxFlag_MenuPulse        = (1 << kNumFlags),
++    kTxFlag_Work             = (kTxFlag_AllFlags & ~kTxFlag_Resume) | kTxFlag_MenuPulse,
+ } TxFlags_t;
+ 
+ typedef enum {
+@@ -78,8 +81,36 @@ static EventGroupHandle_t xEventGroupHandle;
+ static StaticEventGroup_t xCreatedEventGroup;
+ static const char* TAG = "FpgaTx";
+ 
++enum { kMenuPulseMs = 190, kMenuDrainMs = 20 };
++typedef enum { kMenuIdle, kMenuQueued, kMenuActive } MenuPulseState;
++static portMUX_TYPE menuPulseLock = portMUX_INITIALIZER_UNLOCKED;
++static MenuPulseState menuPulse;
++static bool menuPulseEnabled;
++
+ static size_t SetupTxBuffer(uint8_t *const pBuffer, TxIDs_t eID, uint8_t Len, void* pData);
+ 
++static bool SendPokedButtons(uint8_t *buffer, uint16_t buttons)
++{
++    const size_t size = SetupTxBuffer(buffer, kTxCmd_PokeButton, sizeof(buttons), &buttons);
++    return size != 0 && uart_write_bytes(UART_NUM_1, buffer, size) == (int)size;
++}
++
++static bool StartMenuPulse(void)
++{
++    portENTER_CRITICAL(&menuPulseLock);
++    const bool start = menuPulseEnabled && menuPulse == kMenuQueued;
++    if (start) menuPulse = kMenuActive;
++    portEXIT_CRITICAL(&menuPulseLock);
++    return start;
++}
++
++static void FinishMenuPulse(void)
++{
++    portENTER_CRITICAL(&menuPulseLock);
++    menuPulse = kMenuIdle;
++    portEXIT_CRITICAL(&menuPulseLock);
++}
++
+ void FPGA_TxTask(void *arg)
+ {
+     (void)arg;
+@@ -90,6 +121,10 @@ void FPGA_TxTask(void *arg)
+     FPGA_Tx_Resume();
+ 
+     uint8_t TxBuffer[14] = {0};
++    bool menuDown = false;
++    bool releaseQueued = false;
++    TickType_t pulseStart = 0;
++    TickType_t pulseInterval = 0;
+ 
+     while (1)
+     {
+@@ -102,13 +137,40 @@ void FPGA_TxTask(void *arg)
+             portMAX_DELAY
+         );
+ 
++        TickType_t wakeAfter = pdMS_TO_TICKS(100);
++        EventBits_t wakeFlags = kTxFlag_Work;
++        if (menuDown)
++        {
++            // The injected Menu state shares the same FPGA register with
++            // console pokes. Leave those events queued until release.
++            wakeFlags &= ~(kTxFlag_PokeButton | kTxFlag_SetPaletteStyle);
++            const TickType_t elapsed = xTaskGetTickCount() - pulseStart;
++            const TickType_t remaining = elapsed < pulseInterval ? pulseInterval - elapsed : 0;
++            if (remaining < wakeAfter) wakeAfter = remaining;
++        }
+         const EventBits_t EventBits = xEventGroupWaitBits(
+             xEventGroupHandle,
+-            (kTxFlag_WriteBrightness | kTxFlag_SetSysCtl | kTxFlag_RequestFWVer | kTxFlag_PokeButton | kTxFlag_SetPaletteStyle | kTxFlag_SetColorTemp | kTxFlag_RequestBGPD),
++            wakeFlags,
+             pdTRUE, // DO clear the flags to complete the request
+             pdFALSE, // Any bit will do
+-            pdMS_TO_TICKS(100)
+-        );
++            wakeAfter
++        ) & wakeFlags;
++
++        if (menuDown && xTaskGetTickCount() - pulseStart >= pulseInterval)
++        {
++            if (!releaseQueued) releaseQueued = SendPokedButtons(TxBuffer, kButtonBits_MenuEn);
++            if (releaseQueued && uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(kMenuDrainMs)) == ESP_OK)
++            {
++                menuDown = false;
++                releaseQueued = false;
++                FinishMenuPulse();
++            }
++            else
++            {
++                pulseStart = xTaskGetTickCount();
++                pulseInterval = pdMS_TO_TICKS(kMenuDrainMs);
++            }
++        }
+ 
+         if ((EventBits & kTxFlag_WriteBrightness) == kTxFlag_WriteBrightness)
+         {
+@@ -148,9 +210,7 @@ void FPGA_TxTask(void *arg)
+ 
+         if ((EventBits & kTxFlag_PokeButton) == kTxFlag_PokeButton)
+         {
+-            const uint16_t PokedButtons = Button_GetPokedInputs();
+-            const size_t Size = SetupTxBuffer(TxBuffer, kTxCmd_PokeButton, sizeof(PokedButtons), (void*)&PokedButtons);
+-            (void) uart_write_bytes(UART_NUM_1, TxBuffer, Size);
++            (void) SendPokedButtons(TxBuffer, Button_GetPokedInputs());
+         }
+ 
+         if ((EventBits & kTxFlag_RequestBGPD) == kTxFlag_RequestBGPD)
+@@ -210,6 +270,18 @@ void FPGA_TxTask(void *arg)
+             const size_t size = SetupTxBuffer(TxBuffer, kTxCmd_HomeStatus, sizeof(home), home);
+             (void)uart_write_bytes(UART_NUM_1, TxBuffer, size);
+         }
++
++        if ((EventBits & kTxFlag_MenuPulse) && StartMenuPulse())
++        {
++            const bool pressQueued = SendPokedButtons(TxBuffer, kButtonBits_MenuEnAlt);
++            if (pressQueued)
++            {
++                (void) uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(kMenuDrainMs));
++            }
++            menuDown = true;
++            pulseStart = xTaskGetTickCount();
++            pulseInterval = pressQueued ? pdMS_TO_TICKS(kMenuPulseMs) : 0;
++        }
+         memset(TxBuffer, 0x0, sizeof(TxBuffer));
+     }
+ 
+@@ -219,10 +291,21 @@ void FPGA_TxTask(void *arg)
+ void FPGA_Tx_Resume(void)
+ {
+    (void) xEventGroupSetBits(xEventGroupHandle, kTxFlag_Resume);
++   portENTER_CRITICAL(&menuPulseLock);
++   menuPulseEnabled = true;
++   portEXIT_CRITICAL(&menuPulseLock);
+ }
+ 
+ void FPGA_Tx_Pause(void)
+ {
++   portENTER_CRITICAL(&menuPulseLock);
++   menuPulseEnabled = false;
++   if (menuPulse == kMenuQueued) menuPulse = kMenuIdle;
++   portEXIT_CRITICAL(&menuPulseLock);
++
++   // The power manager calls this before light sleep. An in-flight release
++   // must leave the UART before the power manager disables its clock.
++   while (FPGA_Tx_MenuPulsePending()) vTaskDelay(1);
+    (void) xEventGroupClearBits(xEventGroupHandle, kTxFlag_Resume);
+ }
+ 
+@@ -246,6 +329,25 @@ void FPGA_Tx_PokeButtons(void)
+    (void) xEventGroupSetBits(xEventGroupHandle, kTxFlag_PokeButton);
+ }
+ 
++bool FPGA_Tx_RequestMenuPulse(void)
++{
++    portENTER_CRITICAL(&menuPulseLock);
++    const bool accepted = menuPulseEnabled && menuPulse == kMenuIdle;
++    if (accepted) menuPulse = kMenuQueued;
++    portEXIT_CRITICAL(&menuPulseLock);
++
++    if (accepted) (void) xEventGroupSetBits(xEventGroupHandle, kTxFlag_MenuPulse);
++    return accepted;
++}
++
++bool FPGA_Tx_MenuPulsePending(void)
++{
++    portENTER_CRITICAL(&menuPulseLock);
++    const bool pending = menuPulse != kMenuIdle;
++    portEXIT_CRITICAL(&menuPulseLock);
++    return pending;
++}
++
+ void FPGA_Tx_WritePaletteStyle(void)
+ {
+    (void) xEventGroupSetBits(xEventGroupHandle, kTxFlag_SetPaletteStyle);
+diff --git a/main/fpga_tx.h b/main/fpga_tx.h
+index 3ecda62..67cb5a6 100644
+--- a/main/fpga_tx.h
++++ b/main/fpga_tx.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ typedef enum {
+@@ -13,5 +14,9 @@ void FPGA_Tx_SendAll(void);
+ void FPGA_Tx_WriteBrightness(void);
+ void FPGA_Tx_SendSysCtl(void);
+ void FPGA_Tx_PokeButtons(void);
++/* Request a single Menu toggle. Only one pulse can be pending at a time. */
++bool FPGA_Tx_RequestMenuPulse(void);
++/* False after the release has drained from the MCU UART or a queued pulse was canceled. */
++bool FPGA_Tx_MenuPulsePending(void);
+ void FPGA_Tx_WritePaletteStyle(void);
+ void FPGA_Tx_WriteColorTemp(void);

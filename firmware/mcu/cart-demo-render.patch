@@ -1,0 +1,601 @@
+diff --git a/main/render_lab.c b/main/render_lab.c
+index bc0ca80..af1ed21 100644
+--- a/main/render_lab.c
++++ b/main/render_lab.c
+@@ -3,7 +3,9 @@
+ 
+ #include "esp_attr.h"
+ #include "esp_console.h"
++#include "esp_rom_crc.h"
+ #include "esp_timer.h"
++#include "fpga_tx.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/semphr.h"
+ #include "freertos/task.h"
+@@ -20,6 +22,9 @@ enum {
+     kRunSlots = kRunSeconds * kTargetFps,
+     kPreviousFlushTimeoutUs = 250000,
+     kTransferTimeoutUs = 100000,
++    kCartButtonReleaseMs = 150,
++    kMenuPulseTimeoutUs = 600000,
++    kMenuStableUs = 60000,
+ };
+ 
+ typedef enum {
+@@ -37,9 +42,31 @@ typedef enum {
+     kPaceError,
+     kTransferTimeout,
+     kMenuFlushTimeout,
++    kMenuChanged,
++    kMenuPulseBusy,
++    kMenuOpenTimeout,
+ } LabResult;
+ 
++typedef enum {
++    kConsoleSource,
++    kCartridgeSource,
++} LabSource;
++
++typedef struct {
++    int64_t request_us;
++    LabSource source;
++    uint16_t seed;
++    uint8_t palette;
++} LabRequest;
++
+ typedef struct {
++    LabRequest request;
++    int64_t start_us;
++    int64_t first_spi_us;
++    uint32_t first_frame_crc32;
++    uint32_t first_slot;
++    bool opened_menu;
++    bool restored_menu;
+     uint32_t elapsed_us;
+     uint32_t rendered;
+     uint32_t completed;
+@@ -61,7 +88,7 @@ typedef struct {
+ static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
+ static LabPhase phase;
+ static bool stop_requested;
+-static int64_t request_us;
++static LabRequest pending_request;
+ static LabStats last_run;
+ static bool transfer_active;
+ static int64_t transfer_done_us;
+@@ -124,6 +151,9 @@ static void collect_frame(Frame *frame, LabStats *stats)
+ 
+     const uint32_t transfer_us = finished_us - frame->start_us;
+     stats->completed++;
++    if (stats->completed == 1) {
++        stats->first_spi_us = finished_us;
++    }
+     stats->transfer_total_us += transfer_us;
+     if (transfer_us > stats->transfer_max_us) {
+         stats->transfer_max_us = transfer_us;
+@@ -142,9 +172,50 @@ static bool should_stop(void)
+     return stop;
+ }
+ 
+-static LabStats run_benchmark(uint16_t *pixels, void (*queue_frame)(void))
++static bool wait_for_menu(bool visible)
++{
++    const int64_t deadline_us = esp_timer_get_time() + kMenuPulseTimeoutUs;
++    int64_t stable_since_us = -1;
++    do {
++        const int64_t now_us = esp_timer_get_time();
++        if (!FPGA_Tx_MenuPulsePending() && OSD_IsVisible() == visible) {
++            if (stable_since_us < 0) {
++                stable_since_us = now_us;
++            } else if (now_us - stable_since_us >= kMenuStableUs) {
++                return true;
++            }
++        } else {
++            stable_since_us = -1;
++        }
++        vTaskDelay(1);
++    } while (esp_timer_get_time() < deadline_us);
++    return false;
++}
++
++static LabResult open_cartridge_menu(bool *opened)
++{
++    // The FPGA suppresses the Menu gesture while the physical A button is held.
++    vTaskDelay(pdMS_TO_TICKS(kCartButtonReleaseMs));
++    for (unsigned attempt = 0; attempt < 2; ++attempt) {
++        if (should_stop()) {
++            return kStopped;
++        }
++        if (OSD_IsVisible()) {
++            return kMenuChanged;
++        }
++        if (!FPGA_Tx_RequestMenuPulse()) {
++            return kMenuPulseBusy;
++        }
++        if (wait_for_menu(true)) {
++            *opened = true;
++            return should_stop() ? kStopped : kNoResult;
++        }
++    }
++    return kMenuOpenTimeout;
++}
++
++static void run_benchmark(LabStats *stats, uint16_t *pixels, void (*queue_frame)(void))
+ {
+-    LabStats stats = {0};
+     Frame frame = {0};
+ 
+     if (pace_timer == NULL) {
+@@ -153,56 +224,68 @@ static LabStats run_benchmark(uint16_t *pixels, void (*queue_frame)(void))
+             .name = "renderlab",
+         };
+         if (esp_timer_create(&options, &pace_timer) != ESP_OK) {
+-            stats.result = kPaceError;
+-            return stats;
++            stats->result = kPaceError;
++            return;
+         }
+     }
+ 
+-    stats.result = kComplete;
++    stats->result = kComplete;
+     const int64_t start_us = esp_timer_get_time();
++    stats->start_us = start_us;
++    const bool cartridge = stats->request.source == kCartridgeSource;
+     for (unsigned slot = 0; slot < kRunSlots; ++slot) {
+         const int64_t target_us = start_us + slot * kMicrosPerSecond / kTargetFps;
+         const int64_t deadline_us = start_us + (slot + 1) * kMicrosPerSecond / kTargetFps;
+         if (!wait_until(target_us)) {
+-            stats.result = kPaceError;
++            stats->result = kPaceError;
+             break;
+         }
+         if (should_stop()) {
+-            stats.result = kStopped;
++            stats->result = kStopped;
+             break;
+         }
+         if (!OSD_IsVisible()) {
+-            stats.result = kMenuClosed;
++            stats->result = kMenuClosed;
+             break;
+         }
+ 
+-        collect_frame(&frame, &stats);
++        collect_frame(&frame, stats);
+         const int64_t render_start_us = esp_timer_get_time();
+         if (frame.pending) {
+             if (render_start_us - frame.start_us >= kTransferTimeoutUs) {
+-                stats.result = kTransferTimeout;
++                stats->result = kTransferTimeout;
+                 break;
+             }
+-            stats.missed_slots++;
++            stats->missed_slots++;
+             continue;
+         }
+         if (render_start_us >= deadline_us) {
+-            stats.missed_slots++;
++            stats->missed_slots++;
+             continue;
+         }
+ 
+-        render_lab_draw_scene(pixels, render_start_us - start_us);
++        if (cartridge) {
++            render_lab_draw_cartridge_scene(pixels, target_us - start_us,
++                                            stats->request.seed, stats->request.palette);
++        } else {
++            render_lab_draw_scene(pixels, render_start_us - start_us);
++        }
+         const uint32_t render_us = esp_timer_get_time() - render_start_us;
+-        stats.rendered++;
+-        stats.render_total_us += render_us;
+-        if (render_us > stats.render_max_us) {
+-            stats.render_max_us = render_us;
++        stats->rendered++;
++        stats->render_total_us += render_us;
++        if (render_us > stats->render_max_us) {
++            stats->render_max_us = render_us;
+         }
+ 
+         if (!OSD_IsVisible()) {
+-            stats.result = kMenuClosed;
++            stats->result = kMenuClosed;
+             break;
+         }
++        if (cartridge && stats->completed == 0) {
++            stats->first_frame_crc32 = esp_rom_crc32_le(0, (const uint8_t *)pixels,
++                kRenderLabWidth * kRenderLabHeight * sizeof(*pixels));
++            stats->first_slot = slot;
++        }
+         portENTER_CRITICAL(&state_lock);
+         transfer_active = true;
+         portEXIT_CRITICAL(&state_lock);
+@@ -214,21 +297,20 @@ static LabStats run_benchmark(uint16_t *pixels, void (*queue_frame)(void))
+         queue_frame();
+     }
+ 
+-    if (stats.result == kComplete && !wait_until(start_us + kRunSeconds * kMicrosPerSecond)) {
+-        stats.result = kPaceError;
++    if (stats->result == kComplete && !wait_until(start_us + kRunSeconds * kMicrosPerSecond)) {
++        stats->result = kPaceError;
+     }
+ 
+-    collect_frame(&frame, &stats);
++    collect_frame(&frame, stats);
+     while (frame.pending && esp_timer_get_time() - frame.start_us < kTransferTimeoutUs) {
+         vTaskDelay(1);
+-        collect_frame(&frame, &stats);
++        collect_frame(&frame, stats);
+     }
+     if (frame.pending) {
+-        stats.result = kTransferTimeout;
++        stats->result = kTransferTimeout;
+     }
+ 
+-    stats.elapsed_us = esp_timer_get_time() - start_us;
+-    return stats;
++    stats->elapsed_us = esp_timer_get_time() - start_us;
+ }
+ 
+ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+@@ -236,7 +318,7 @@ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+ {
+     portENTER_CRITICAL(&state_lock);
+     const LabPhase current = phase;
+-    const int64_t pending_since_us = request_us;
++    const LabRequest request = pending_request;
+     portEXIT_CRITICAL(&state_lock);
+ 
+     if (current == kIdle) {
+@@ -257,16 +339,18 @@ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+     }
+ 
+     const bool stopped = should_stop();
+-    const bool visible = OSD_IsVisible();
+-    if (draw_buf->flushing && !stopped && visible &&
+-        esp_timer_get_time() - pending_since_us < kPreviousFlushTimeoutUs) {
++    const bool cartridge = request.source == kCartridgeSource;
++    const bool expected_menu = OSD_IsVisible() != cartridge;
++    if (draw_buf->flushing && !stopped && expected_menu &&
++        esp_timer_get_time() - request.request_us < kPreviousFlushTimeoutUs) {
+         vTaskDelay(1);
+         return true;
+     }
+-    if (stopped || !visible || draw_buf->flushing) {
++    if (stopped || !expected_menu || draw_buf->flushing) {
++        const LabResult unavailable = cartridge ? kMenuChanged : kMenuClosed;
++        const LabResult result = stopped ? kStopped : !expected_menu ? unavailable : kMenuFlushTimeout;
+         portENTER_CRITICAL(&state_lock);
+-        const LabResult result = stopped ? kStopped : !visible ? kMenuClosed : kMenuFlushTimeout;
+-        last_run = (LabStats){.result = result};
++        last_run = (LabStats){.request = request, .result = result};
+         phase = kIdle;
+         portEXIT_CRITICAL(&state_lock);
+         return false;
+@@ -275,7 +359,22 @@ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+     portENTER_CRITICAL(&state_lock);
+     phase = kRunning;
+     portEXIT_CRITICAL(&state_lock);
+-    const LabStats stats = run_benchmark(pixels, queue_frame);
++
++    LabStats stats = {.request = request};
++    if (cartridge) {
++        stats.result = open_cartridge_menu(&stats.opened_menu);
++    }
++    if (stats.result == kNoResult) {
++        run_benchmark(&stats, pixels, queue_frame);
++    }
++    if (stats.opened_menu) {
++        // A physical Menu gesture owns dismissal when visibility was lost mid-run.
++        if (stats.result == kMenuClosed || !OSD_IsVisible()) {
++            stats.restored_menu = wait_for_menu(false);
++        } else if (FPGA_Tx_RequestMenuPulse()) {
++            stats.restored_menu = wait_for_menu(false);
++        }
++    }
+     portENTER_CRITICAL(&state_lock);
+     last_run = stats;
+     phase = kRestoring;
+@@ -283,6 +382,45 @@ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+     return true;
+ }
+ 
++static bool submit_request(LabSource source, uint16_t seed, uint8_t palette)
++{
++    const int64_t requested_us = esp_timer_get_time();
++    portENTER_CRITICAL(&state_lock);
++    const bool accepted = phase == kIdle;
++    if (accepted) {
++        stop_requested = false;
++        pending_request = (LabRequest){
++            .request_us = requested_us,
++            .source = source,
++            .seed = seed,
++            .palette = palette,
++        };
++        phase = kPending;
++    }
++    portEXIT_CRITICAL(&state_lock);
++    return accepted;
++}
++
++bool render_lab_request_cartridge_scene(uint16_t seed, uint8_t palette)
++{
++    return seed != 0 && palette <= 2 && !OSD_IsVisible() &&
++        submit_request(kCartridgeSource, seed, palette);
++}
++
++bool render_lab_cartridge_active(void)
++{
++    portENTER_CRITICAL(&state_lock);
++    const bool active = (phase == kPending || phase == kRunning) &&
++        pending_request.source == kCartridgeSource;
++    portEXIT_CRITICAL(&state_lock);
++    return active;
++}
++
++static const char *source_name(LabSource source)
++{
++    return source == kCartridgeSource ? "cartridge" : "console";
++}
++
+ static const char *result_name(LabResult result)
+ {
+     switch (result) {
+@@ -292,6 +430,9 @@ static const char *result_name(LabResult result)
+         case kPaceError: return "timer_error";
+         case kTransferTimeout: return "spi_timeout";
+         case kMenuFlushTimeout: return "menu_flush_timeout";
++        case kMenuChanged: return "menu_changed";
++        case kMenuPulseBusy: return "menu_pulse_busy";
++        case kMenuOpenTimeout: return "menu_open_timeout";
+         default: return "none";
+     }
+ }
+@@ -301,10 +442,13 @@ static void print_status(void)
+     portENTER_CRITICAL(&state_lock);
+     const LabPhase current = phase;
+     const LabStats stats = last_run;
++    const LabRequest request = pending_request;
+     portEXIT_CRITICAL(&state_lock);
+ 
+     if (current == kPending || current == kRunning) {
+-        printf("renderlab %s\n", current == kPending ? "pending" : "running");
++        printf("renderlab %s source=%s seed=%u palette=%u request_us=%" PRId64 "\n",
++               current == kPending ? "pending" : "running", source_name(request.source),
++               (unsigned)request.seed, (unsigned)request.palette, request.request_us);
+         return;
+     }
+     if (stats.result == kNoResult) {
+@@ -320,11 +464,18 @@ static void print_status(void)
+            " rendered=%" PRIu32 " spi_completed=%" PRIu32 " spi_fps=%" PRIu32 ".%03" PRIu32
+            " render_mean_us=%" PRIu32 " render_max_us=%" PRIu32
+            " spi_mean_us=%" PRIu32 " spi_max_us=%" PRIu32
+-           " missed_slots=%" PRIu32 " late_transfers=%" PRIu32 "\n",
++           " missed_slots=%" PRIu32 " late_transfers=%" PRIu32
++           " source=%s seed=%u palette=%u request_us=%" PRId64 " start_us=%" PRId64
++           " first_spi_us=%" PRId64 " first_slot=%" PRIu32 " first_frame_crc32=%08" PRIx32
++           " menu_opened=%u menu_restored=%u\n",
+            result_name(stats.result), (unsigned)(current == kRestoring),
+            stats.elapsed_us, stats.rendered, stats.completed, fps_milli / 1000, fps_milli % 1000,
+            mean_render_us, stats.render_max_us, mean_transfer_us, stats.transfer_max_us,
+-           stats.missed_slots, stats.late_transfers);
++           stats.missed_slots, stats.late_transfers, source_name(stats.request.source),
++           (unsigned)stats.request.seed, (unsigned)stats.request.palette, stats.request.request_us,
++           stats.start_us, stats.first_spi_us, stats.first_slot,
++           stats.completed ? stats.first_frame_crc32 : 0,
++           (unsigned)stats.opened_menu, (unsigned)stats.restored_menu);
+ }
+ 
+ static int command(int argc, char **argv)
+@@ -353,14 +504,7 @@ static int command(int argc, char **argv)
+         return 1;
+     }
+ 
+-    portENTER_CRITICAL(&state_lock);
+-    const bool accepted = phase == kIdle;
+-    if (accepted) {
+-        stop_requested = false;
+-        request_us = esp_timer_get_time();
+-        phase = kPending;
+-    }
+-    portEXIT_CRITICAL(&state_lock);
++    const bool accepted = submit_request(kConsoleSource, 0, 0);
+     puts(accepted ? "renderlab queued" : "renderlab busy");
+     return accepted ? 0 : 1;
+ }
+diff --git a/main/render_lab.h b/main/render_lab.h
+index 544aa67..2a8eca0 100644
+--- a/main/render_lab.h
++++ b/main/render_lab.h
+@@ -8,6 +8,12 @@
+ 
+ esp_err_t render_lab_register_console(void);
+ 
++/* Enqueue one bounded cartridge-owned run from the FPGA RX task. */
++bool render_lab_request_cartridge_scene(uint16_t seed, uint8_t palette);
++
++/* True while the cartridge session needs the renderer and native menu link awake. */
++bool render_lab_cartridge_active(void);
++
+ /* Called only on the LVGL task. Returns true while the lab owns the display. */
+ bool render_lab_service(lv_disp_t *display, lv_disp_draw_buf_t *draw_buf,
+                         uint16_t *pixels, void (*queue_frame)(void));
+diff --git a/main/render_lab_scene.c b/main/render_lab_scene.c
+index 740fc93..69574da 100644
+--- a/main/render_lab_scene.c
++++ b/main/render_lab_scene.c
+@@ -46,15 +46,24 @@ static void rect(uint16_t *pixels, int left, int top, int right, int bottom, uin
+     }
+ }
+ 
+-static void night_sky(uint16_t *pixels, unsigned motion)
++static uint16_t scene_color(uint8_t palette, unsigned r, unsigned g, unsigned b)
++{
++    switch (palette) {
++        case 1: return rgb565(b / 2 + g / 4, (g + r) / 2, r);
++        case 2: return rgb565(r / 2 + g / 3, r, b / 3);
++        default: return rgb565(r, g, b);
++    }
++}
++
++static void night_sky(uint16_t *pixels, unsigned motion, int sun_x, uint8_t palette)
+ {
+     for (int y = 0; y < kHorizon; ++y) {
+-        const uint16_t sky = rgb565(16 + y / 2, 12 + y / 5, 10 + y / 5);
+-        const uint16_t halo = rgb565(78 + y / 3, 31 + y / 4, 29 + y / 3);
+-        const uint16_t sun = rgb565(253, 236 - y, 208 - y);
++        const uint16_t sky = scene_color(palette, 16 + y / 2, 12 + y / 5, 10 + y / 5);
++        const uint16_t halo = scene_color(palette, 78 + y / 3, 31 + y / 4, 29 + y / 3);
++        const uint16_t sun = scene_color(palette, 253, 236 - y, 208 - y);
+         const int dy = y - 39;
+         for (int x = 0; x < kRenderLabWidth; ++x) {
+-            const int dx = x - 115;
++            const int dx = x - sun_x;
+             const int distance = dx * dx + dy * dy;
+             uint16_t color = distance < 29 * 29 ? halo : sky;
+             if (distance <= 22 * 22 && (dy < 2 || (y % 6 < 4))) {
+@@ -67,23 +76,25 @@ static void night_sky(uint16_t *pixels, unsigned motion)
+     for (unsigned i = 0; i < 24; ++i) {
+         const int x = (i * 47 + 119 - (motion / 24) % 31) % kRenderLabWidth;
+         const int y = 3 + (i * 11) % 34;
+-        if (x < 85 || x > 146 || y < 14) {
++        if (x < sun_x - 30 || x > sun_x + 31 || y < 14) {
+             const uint16_t color = ((motion / 14 + i) % 7 == 0)
+-                ? rgb565(253, 236, 208) : rgb565(145, 95, 84);
++                ? scene_color(palette, 253, 236, 208) : scene_color(palette, 145, 95, 84);
+             span(pixels, y, x, x, color);
+         }
+     }
+ 
++    const uint16_t far_color = scene_color(palette, 72, 38, 31);
++    const uint16_t near_color = scene_color(palette, 42, 27, 23);
+     for (int x = 0; x < kRenderLabWidth; ++x) {
+         const unsigned drift = x + motion / 30;
+         const int far_top = 69 - triangle(drift + 15, 48) / 2 - triangle(drift * 3, 32) / 3;
+         const int near_top = 72 - triangle(drift + 71, 76) / 2 - triangle(drift, 18) / 2;
+         for (int y = far_top; y < kHorizon; ++y) {
+-            pixels[y * kRenderLabWidth + x] = rgb565(72, 38, 31);
++            pixels[y * kRenderLabWidth + x] = far_color;
+         }
+-        const uint16_t ridge = (triangle(drift, 18) < 4) ? rgb565(116, 59, 51) : rgb565(77, 42, 35);
++        const uint16_t ridge = (triangle(drift, 18) < 4) ? scene_color(palette, 116, 59, 51) : scene_color(palette, 77, 42, 35);
+         for (int y = near_top; y < kHorizon; ++y) {
+-            pixels[y * kRenderLabWidth + x] = y == near_top ? ridge : rgb565(42, 27, 23);
++            pixels[y * kRenderLabWidth + x] = y == near_top ? ridge : near_color;
+         }
+     }
+ }
+@@ -94,7 +105,7 @@ static int road_center(int depth, unsigned motion)
+     return kRenderLabWidth / 2 + bend * (depth + 16) / 160;
+ }
+ 
+-static void drive_surface(uint16_t *pixels, unsigned motion)
++static void drive_surface(uint16_t *pixels, unsigned motion, uint8_t palette)
+ {
+     for (int y = kHorizon; y < kRenderLabHeight; ++y) {
+         // Project a textured flat plane; coordinates advance in the world as the vehicle travels.
+@@ -105,12 +116,12 @@ static void drive_surface(uint16_t *pixels, unsigned motion)
+         const unsigned track = depth + (motion * 2) % 384;
+         const bool road_dash = (track / 7) % 3 == 0;
+         const bool bright_curb = (track / 4) % 2 == 0;
+-        const uint16_t gravel = rgb565(47 + below / 4, 25 + below / 8, 21 + below / 5);
+-        const uint16_t grid = rgb565(90 + below / 3, 46 + below / 5, 40 + below / 5);
+-        const uint16_t pavement = rgb565(28 + below / 6, 22 + below / 6, 18 + below / 6);
+-        const uint16_t curb = bright_curb ? rgb565(235, 129, 116) : rgb565(113, 49, 41);
+-        const uint16_t dash = rgb565(253, 236, 208);
+-        const uint16_t mark = rgb565(83, 52, 45);
++        const uint16_t gravel = scene_color(palette, 47 + below / 4, 25 + below / 8, 21 + below / 5);
++        const uint16_t grid = scene_color(palette, 90 + below / 3, 46 + below / 5, 40 + below / 5);
++        const uint16_t pavement = scene_color(palette, 28 + below / 6, 22 + below / 6, 18 + below / 6);
++        const uint16_t curb = bright_curb ? scene_color(palette, 235, 129, 116) : scene_color(palette, 113, 49, 41);
++        const uint16_t dash = scene_color(palette, 253, 236, 208);
++        const uint16_t mark = scene_color(palette, 83, 52, 45);
+         const int scale = 192 + depth * 8;
+         int world_u = scale * (kRenderLabWidth / 2 - center);
+         for (int x = 0; x < kRenderLabWidth; ++x, world_u += scale) {
+@@ -132,7 +143,7 @@ static void drive_surface(uint16_t *pixels, unsigned motion)
+     }
+ }
+ 
+-static void gates(uint16_t *pixels, unsigned motion)
++static void gates(uint16_t *pixels, unsigned motion, uint8_t palette)
+ {
+     const int phase = motion % 44;
+     for (int gate = 5; gate >= 0; --gate) {
+@@ -148,9 +159,9 @@ static void gates(uint16_t *pixels, unsigned motion)
+         const int thickness = 1 + 68 / z;
+         const int left = x - half_span;
+         const int right = x + half_span;
+-        const uint16_t structure = rgb565(74, 42, 35);
+-        const uint16_t trim = z < 102 ? rgb565(235, 129, 116) : rgb565(155, 76, 64);
+-        const uint16_t beacon = rgb565(254, 84, 71);
++        const uint16_t structure = scene_color(palette, 74, 42, 35);
++        const uint16_t trim = z < 102 ? scene_color(palette, 235, 129, 116) : scene_color(palette, 155, 76, 64);
++        const uint16_t beacon = scene_color(palette, 254, 84, 71);
+ 
+         rect(pixels, left - thickness, top, right + thickness, top + thickness + 1, structure);
+         rect(pixels, left, top, right, top, trim);
+@@ -163,15 +174,15 @@ static void gates(uint16_t *pixels, unsigned motion)
+     }
+ }
+ 
+-static void hovercraft(uint16_t *pixels, unsigned motion)
++static void hovercraft(uint16_t *pixels, unsigned motion, uint8_t palette)
+ {
+     const int center = kRenderLabWidth / 2 + (triangle(motion, 96) - 24) / 8;
+     const int y = 115 + triangle(motion, 40) / 9;
+-    const uint16_t hull = rgb565(49, 32, 28);
+-    const uint16_t wing = rgb565(235, 129, 116);
+-    const uint16_t canopy = rgb565(253, 236, 208);
+-    const uint16_t exhaust = rgb565(254, 84 + (motion * 17) % 75, 71);
+-    const uint16_t shadow = rgb565(16, 12, 10);
++    const uint16_t hull = scene_color(palette, 49, 32, 28);
++    const uint16_t wing = scene_color(palette, 235, 129, 116);
++    const uint16_t canopy = scene_color(palette, 253, 236, 208);
++    const uint16_t exhaust = scene_color(palette, 254, 84 + (motion * 17) % 75, 71);
++    const uint16_t shadow = scene_color(palette, 16, 12, 10);
+     rect(pixels, center - 13, y + 17, center + 13, y + 18, shadow);
+     for (int row = 0; row < 10; ++row) {
+         const int span_half = 3 + row;
+@@ -186,11 +197,24 @@ static void hovercraft(uint16_t *pixels, unsigned motion)
+     span(pixels, y + 14, center + 6, center + 8, exhaust);
+ }
+ 
++static void draw_scene(uint16_t *pixels, uint32_t elapsed_us, uint16_t seed, uint8_t palette)
++{
++    // Seed advances the route, stars and ridges independently of elapsed time.
++    const uint32_t route = (uint32_t)seed * UINT32_C(2654435761);
++    const unsigned motion = elapsed_us / 8333 + (route >> 16) % 440;
++    const int sun_x = 115 - (int)((route >> 8) & 63);
++    night_sky(pixels, motion, sun_x, palette);
++    drive_surface(pixels, motion, palette);
++    gates(pixels, motion, palette);
++    hovercraft(pixels, motion, palette);
++}
++
+ void render_lab_draw_scene(uint16_t *pixels, uint32_t elapsed_us)
+ {
+-    const unsigned motion = elapsed_us / 8333;
+-    night_sky(pixels, motion);
+-    drive_surface(pixels, motion);
+-    gates(pixels, motion);
+-    hovercraft(pixels, motion);
++    draw_scene(pixels, elapsed_us, 0, 0);
++}
++
++void render_lab_draw_cartridge_scene(uint16_t *pixels, uint32_t elapsed_us, uint16_t seed, uint8_t palette)
++{
++    draw_scene(pixels, elapsed_us, seed, palette);
+ }
+diff --git a/main/render_lab_scene.h b/main/render_lab_scene.h
+index 09ab3ff..d61b30d 100644
+--- a/main/render_lab_scene.h
++++ b/main/render_lab_scene.h
+@@ -8,3 +8,5 @@ enum {
+ };
+ 
+ void render_lab_draw_scene(uint16_t *pixels, uint32_t elapsed_us);
++
++void render_lab_draw_cartridge_scene(uint16_t *pixels, uint32_t elapsed_us, uint16_t seed, uint8_t palette);

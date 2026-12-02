@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apogee Run</title>
+<style>
+:root{color-scheme:dark;--ink:#0b1120;--panel:#121d33;--paper:#f5ead0;--muted:#a6b1c6;--ice:#9ef5e6;--red:#f07154;--line:#334663}
+*{box-sizing:border-box}
+body{margin:0;color:var(--paper);background:radial-gradient(ellipse at 75% -5%,#263e5a 0%,transparent 58%),linear-gradient(150deg,#111d2e,#090d18 71%);min-height:100dvh;font-family:ui-sans-serif,system-ui,sans-serif}
+main{max-width:1240px;margin:auto;padding:clamp(22px,4vh,45px) clamp(16px,4vw,48px)}
+header{display:flex;justify-content:space-between;gap:14px;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--line);font:650 11px ui-monospace,monospace;letter-spacing:.19em;text-transform:uppercase}
+.orbit{width:31px;height:15px;margin-right:10px;vertical-align:-3px;border:1px solid var(--ice);border-radius:50%;display:inline-block;transform:rotate(-24deg);position:relative}
+.orbit::before{content:'';width:8px;height:8px;border-radius:50%;background:var(--ice);position:absolute;top:2px;left:11px}
+header span:last-child{color:var(--muted);text-align:right}
+article{display:grid;grid-template-columns:minmax(260px,.67fr) minmax(350px,1fr);gap:clamp(24px,5vw,65px);align-items:center;padding-top:clamp(22px,4.5vh,52px)}
+.eyebrow{margin:0 0 13px;color:var(--ice);font:650 12px ui-monospace,monospace;letter-spacing:.21em;text-transform:uppercase}
+h1{margin:0;font-size:clamp(61px,9vw,141px);font-weight:900;line-height:.76;letter-spacing:-.10em}
+h1 span{display:block;color:var(--red);margin-top:12px}
+.description{color:var(--muted);max-width:28ch;margin:30px 0 20px;font-size:16px;line-height:1.55}
+.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:23px}
+button{background:transparent;border:1px solid var(--line);border-radius:3px;color:var(--paper);padding:10px 12px;cursor:pointer;font:700 13px ui-monospace,monospace}
+button.primary{background:var(--paper);color:#11182a;border-color:var(--paper);padding:12px 18px}
+button:hover,button.active{border-color:var(--ice);color:var(--ice)}
+button.primary:hover{color:#11182a;background:var(--ice)}
+button:focus-visible{outline:2px solid var(--ice);outline-offset:3px}
+dl{border-top:1px solid var(--line);display:grid;grid-template-columns:auto 1fr;gap:10px 12px;margin:0;padding-top:17px;color:var(--muted);font-size:13px}
+dt{min-width:92px;color:var(--paper);font:650 12px ui-monospace,monospace}
+dd{margin:0}
+section[aria-label="Race display"]{width:100%;justify-self:end}
+@media(min-width:801px){section[aria-label="Race display"]{max-width:calc((100svh - 145px) * 10 / 9)}}
+.monitor{padding:12px;background:linear-gradient(165deg,#25364d,#121a2d 65%);border:1px solid #48617b;border-radius:7px;box-shadow:0 26px 55px #0007}
+canvas{display:block;width:100%;height:auto;aspect-ratio:10/9;image-rendering:pixelated;background:#0a1123;border:1px solid #090c19}
+.monitor-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 1px 0;color:var(--muted);font:650 10px ui-monospace,monospace;letter-spacing:.12em}
+#status{color:var(--ice);letter-spacing:.06em}
+.touch{display:none;margin-top:12px;grid-template-columns:repeat(5,1fr);gap:6px;touch-action:none}
+.touch button{padding:9px 3px;min-width:0;font-size:11px;touch-action:none}
+@media(max-width:800px){article{grid-template-columns:1fr}.monitor{grid-row:1}h1 span{display:inline;margin-left:.16em}h1{font-size:clamp(51px,13vw,85px)} .description{margin-top:18px}}
+@media(pointer:coarse),(max-width:650px){.touch{display:grid}}
+</style>
+</head>
+<body>
+<main>
+<header><span><i class="orbit" aria-hidden="true"></i>Chromatic Orbit</span><span>160 × 144 · ESP32 race build</span></header>
+<article>
+<section>
+<p class="eyebrow">Lunar test range</p>
+<h1>Apogee <span>Run</span></h1>
+<p class="description">Two laps under Saturn. Use the cyan strips to recharge and pass three rivals before the finish.</p>
+<div class="actions"><button id="start" class="primary">Start race</button><button id="audio" aria-pressed="false">Sound off</button></div>
+<dl><dt>← / →</dt><dd>Steer</dd><dt>Space / Z</dt><dd>Accelerate</dd><dt>↓</dt><dd>Brake</dd><dt>↑ / Shift</dt><dd>Boost</dd><dt>R</dt><dd>Restart</dd></dl>
+</section>
+<section aria-label="Race display">
+<div class="monitor">
+<canvas id="screen" width="160" height="144" tabindex="0" aria-label="Apogee Run race"></canvas>
+<div class="monitor-bar"><span>APOGEE TEST RANGE</span><span id="status" role="status">Loading</span></div>
+</div>
+<div class="touch" aria-label="Touch controls">
+<button data-mask="1" aria-label="Steer left">◀</button><button data-mask="2" aria-label="Steer right">▶</button>
+<button data-mask="8">Brake</button><button data-mask="16">Boost</button><button data-mask="4">Throttle</button>
+</div>
+</section>
+</article>
+</main>
+<script>
+const canvas = document.querySelector('#screen');
+const ctx = canvas.getContext('2d', { alpha: false });
+const frame = ctx.createImageData(160, 144);
+const statusText = document.querySelector('#status');
+const startButton = document.querySelector('#start');
+const soundButton = document.querySelector('#audio');
+const keys = new Map([['ArrowLeft',1],['ArrowRight',2],['Space',4],['KeyZ',4],
+  ['ArrowDown',8],['ArrowUp',16],['ShiftLeft',16],['ShiftRight',16]]);
+const pressed = new Set(), touches = new Map();
+const storageKey = 'chromatic-apogee-run-@@CARTRIDGE_ID@@';
+let core, started = false, completed = false, next = 0, saved = [];
+let audio, oscillator, volume, muted = true, lastCountdown = 150;
+try { saved = JSON.parse(localStorage.getItem(storageKey) ?? '[]'); } catch (error) {}
+if (!Array.isArray(saved)) saved = [];
+
+function display() {
+  const src = new Uint16Array(core.memory.buffer, core.draw(), 160 * 144);
+  for (let i = 0, j = 0; i < src.length; i++, j += 4) {
+    const value = src[i];
+    frame.data[j] = (value >> 11) * 255 / 31;
+    frame.data[j + 1] = ((value >> 5) & 63) * 255 / 63;
+    frame.data[j + 2] = (value & 31) * 255 / 31;
+    frame.data[j + 3] = 255;
+  }
+  ctx.putImageData(frame, 0, 0);
+}
+
+function start() {
+  if (!core) return;
+  core.boot(saved[0] || 0, saved[1] || 0);
+  started = true;
+  completed = false;
+  lastCountdown = 150;
+  next = 0;
+  statusText.textContent = 'On the grid';
+  startButton.textContent = 'Restart race';
+  canvas.focus({ preventScroll: true });
+}
+
+function updateSound() {
+  if (!oscillator) return;
+  const speed = core.telemetry(0);
+  oscillator.frequency.setTargetAtTime(36 + speed / 5, audio.currentTime, .06);
+  const level = muted || !started || completed ? 0 : .015 + speed / 56000;
+  volume.gain.setTargetAtTime(level, audio.currentTime, .08);
+  const countdown = core.telemetry(6);
+  if (!muted && started && countdown !== lastCountdown && countdown % 50 === 0) {
+    const beep = audio.createOscillator(), envelope = audio.createGain();
+    beep.frequency.value = countdown ? 530 : 810;
+    envelope.gain.setValueAtTime(.075, audio.currentTime);
+    envelope.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .16);
+    beep.connect(envelope).connect(audio.destination);
+    beep.start(); beep.stop(audio.currentTime + .18);
+  }
+  lastCountdown = countdown;
+}
+
+function tick(now) {
+  if (started) {
+    if (!next || now - next > 200) next = now;
+    let buttons = 0;
+    for (const code of pressed) buttons |= keys.get(code) || 0;
+    for (const mask of touches.values()) buttons |= mask;
+    while (now >= next) { core.step(buttons); next += 1000 / 60; }
+    if (core.telemetry(3) && !completed) {
+      completed = true;
+      saved = [core.telemetry(4), core.telemetry(5)];
+      try { localStorage.setItem(storageKey, JSON.stringify(saved)); } catch (error) {}
+      statusText.textContent = `Finish · P${core.telemetry(2)} · ${(core.telemetry(1)/60).toFixed(2)} s`;
+    } else if (!completed && !core.telemetry(6)) {
+      statusText.textContent = 'Race in progress';
+    }
+    updateSound();
+  }
+  display();
+  requestAnimationFrame(tick);
+}
+
+startButton.addEventListener('click', start);
+soundButton.addEventListener('click', async () => {
+  try {
+    if (!audio) {
+      audio = new AudioContext();
+      oscillator = audio.createOscillator();
+      oscillator.type = 'triangle';
+      volume = audio.createGain();
+      volume.gain.value = 0;
+      oscillator.connect(volume).connect(audio.destination);
+      oscillator.start();
+    }
+    await audio.resume();
+    muted = !muted;
+    soundButton.textContent = muted ? 'Sound off' : 'Sound on';
+    soundButton.setAttribute('aria-pressed', String(!muted));
+  } catch (error) { soundButton.textContent = 'Audio unavailable'; }
+});
+addEventListener('keydown', event => {
+  if (keys.has(event.code) && event.target.tagName !== 'BUTTON') {
+    event.preventDefault();
+    pressed.add(event.code);
+    if (!started) start();
+  }
+  if (event.code === 'KeyR' && !event.repeat) start();
+});
+addEventListener('keyup', event => pressed.delete(event.code));
+addEventListener('blur', () => { pressed.clear(); touches.clear(); });
+for (const control of document.querySelectorAll('.touch button')) {
+  control.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    control.setPointerCapture(event.pointerId);
+    touches.set(event.pointerId, Number(control.dataset.mask));
+    if (!started) start();
+  });
+  for (const eventName of ['pointerup','pointercancel','lostpointercapture'])
+    control.addEventListener(eventName, event => touches.delete(event.pointerId));
+}
+const moduleBytes = Uint8Array.from(atob('@@WASM@@'), c => c.charCodeAt(0));
+WebAssembly.instantiate(moduleBytes).then(({ instance }) => {
+  core = instance.exports;
+  if (!core.boot(saved[0] || 0, saved[1] || 0)) throw Error('Course data is invalid');
+  statusText.textContent = saved[0] ? `Best · ${(saved[0]/60).toFixed(2)} s` : 'Ready';
+  requestAnimationFrame(tick);
+}).catch(error => { statusText.textContent = error.message; });
+</script>
+</body>
+</html>

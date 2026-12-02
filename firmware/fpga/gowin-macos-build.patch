@@ -1,0 +1,16 @@
+diff --git a/esp32t/build_options.tcl b/esp32t/build_options.tcl
+index d55b515..0eef23e 100644
+--- a/esp32t/build_options.tcl
++++ b/esp32t/build_options.tcl
+@@ -64,6 +64,11 @@ foreach {key option} {
+     VCC vcc
+ } {
+     set value [ide_option $key]
++    if {$key eq "Generate_Plain_Text_Timing_Report" && $value eq "0"} {
++        # Gowin 1.9.12.04-1 on macOS does not expose this disabled report option.
++        # Keep the normal timing checks and HTML timing report.
++        continue
++    }
+     puts "IDE option: -$option $value"
+     set_option -$option $value
+ }

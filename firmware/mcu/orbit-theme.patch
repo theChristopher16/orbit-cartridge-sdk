@@ -1,0 +1,206 @@
+diff --git a/components/common/color.h b/components/common/color.h
+index 1c86c0e..2532133 100644
+--- a/components/common/color.h
++++ b/components/common/color.h
+@@ -6,10 +6,12 @@ enum {
+     kColor_White = 0xFFFFFF,
+     kColor_Grey  = 0x666666,
+     kColor_Black = 0x000000,
+-    kColor_MenuPanel = 0x15263D,
+-    kColor_MenuBorder = 0x405B78,
+-    kColor_MenuFocus = 0x294D74,
+-    kColor_MenuTitle = 0xFFE4A6,
+-    kColor_MenuText = 0xF9F1E0,
+-    kColor_MenuMuted = 0xBCCADB,
++    kColor_MenuPanel = 0x191410,
++    kColor_MenuBorder = 0x635045,
++    kColor_MenuFocus = 0x372420,
++    kColor_MenuTitle = 0xFDECD0,
++    kColor_MenuText = 0xFDECD0,
++    kColor_MenuMuted = 0xB9A99B,
++    kColor_MenuAccent = 0xEB8174,
++    kColor_MenuSignal = 0xFE5447,
+ };
+diff --git a/components/menu_mgr/menu_mgr.c b/components/menu_mgr/menu_mgr.c
+index 707462f..42c88ca 100644
+--- a/components/menu_mgr/menu_mgr.c
++++ b/components/menu_mgr/menu_mgr.c
+@@ -4,6 +4,7 @@
+ #include "esp_log.h"
+ 
+ LV_IMG_DECLARE(img_chromatic_guide);
++LV_FONT_DECLARE(chibit_mr);
+ 
+ typedef enum {
+     kPage_Home,
+@@ -38,8 +39,8 @@ enum {
+     kLinkX = 7,
+     kLinkWidth = 128,
+     kLinkY = 29,
+-    kLinkHeight = 15,
+-    kLinkStride = 17,
++    kLinkHeight = 16,
++    kLinkStride = 18,
+     kFootLeft = 9,
+     kFootRight = 110,
+     kFootY = 120,
+@@ -134,21 +135,18 @@ static void draw_link(lv_obj_t* parent, unsigned index, uint8_t selected, const
+     lv_obj_t* row = plain(parent);
+     lv_obj_set_pos(row, kLinkX, y);
+     lv_obj_set_size(row, kLinkWidth, kLinkHeight);
+-    lv_obj_set_style_radius(row, 3, 0);
+     if (selected == index)
+     {
+         lv_obj_set_style_bg_color(row, lv_color_hex(kColor_MenuFocus), 0);
+         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+-        lv_obj_set_style_border_color(row, accent, 0);
+-        lv_obj_set_style_border_width(row, 1, 0);
+         lv_obj_t* tick = plain(row);
+-        lv_obj_set_pos(tick, 0, 1);
+-        lv_obj_set_size(tick, 2, 11);
+-        lv_obj_set_style_bg_color(tick, accent, 0);
++        lv_obj_set_pos(tick, 0, 0);
++        lv_obj_set_size(tick, 2, kLinkHeight);
++        lv_obj_set_style_bg_color(tick, lv_color_hex(kColor_MenuSignal), 0);
+         lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
+     }
+-    label(row, OSD_GetStyleTextWhite_L(), title, 7, selected == index ? -1 : 0);
+-    lv_obj_t* arrow = label(row, OSD_GetStyleTextWhite(), ">", 118, selected == index ? 2 : 3);
++    label(row, OSD_GetStyleTextWhite_L(), title, 8, 1);
++    lv_obj_t* arrow = label(row, OSD_GetStyleTextWhite(), ">", 118, 4);
+     lv_obj_set_style_text_color(arrow, selected == index ? accent : lv_color_hex(kColor_MenuMuted), 0);
+ }
+ 
+@@ -156,7 +154,7 @@ static const char* page_title(void)
+ {
+     switch (ctx.page)
+     {
+-        case kPage_Home: return "NOW PLAYING";
++        case kPage_Home: return "ORBIT";
+         case kPage_Display: return "Display";
+         case kPage_Controls: return "Controls";
+         case kPage_Settings:
+@@ -176,14 +174,6 @@ static const char* page_title(void)
+     return "";
+ }
+ 
+-static lv_color_t page_accent(void)
+-{
+-    if (ctx.page == kPage_Settings) return ctx.menus[ctx.tab]->Accent;
+-    if (ctx.page == kPage_Display) return ctx.menus[kTabID_Display]->Accent;
+-    if (ctx.page == kPage_Controls) return ctx.menus[kTabID_Controls]->Accent;
+-    return lv_color_hex(kColor_MenuTitle);
+-}
+-
+ static const char* left_hint(void)
+ {
+     if (ctx.page != kPage_Settings) return "A OPEN";
+@@ -200,7 +190,7 @@ static const char* left_hint(void)
+ 
+ static void create_shell(lv_obj_t* screen)
+ {
+-    const lv_color_t accent = page_accent();
++    const lv_color_t accent = lv_color_hex(kColor_MenuAccent);
+     ctx.panel = plain(screen);
+     lv_obj_set_pos(ctx.panel, kPanelX, kPanelY);
+     lv_obj_set_size(ctx.panel, kPanelWidth, kPanelHeight);
+@@ -208,10 +198,18 @@ static void create_shell(lv_obj_t* screen)
+     lv_obj_set_style_bg_opa(ctx.panel, LV_OPA_COVER, 0);
+     lv_obj_set_style_border_color(ctx.panel, lv_color_hex(kColor_MenuBorder), 0);
+     lv_obj_set_style_border_width(ctx.panel, 1, 0);
+-    lv_obj_set_style_radius(ctx.panel, 4, 0);
+ 
+     lv_obj_t* title = label(ctx.panel, OSD_GetStyleTextWhite_L(), page_title(), 7, 5);
+-    lv_obj_set_style_text_color(title, accent, 0);
++    lv_obj_set_style_text_color(title, lv_color_hex(kColor_MenuTitle), 0);
++    if (ctx.page == kPage_Home)
++    {
++        lv_obj_set_style_text_letter_space(title, 2, 0);
++        lv_obj_t* status = label(ctx.panel, OSD_GetStyleTextGrey(), "NOW PLAYING", 72, 10);
++        lv_obj_set_style_text_font(status, &chibit_mr, 0);
++        lv_obj_set_width(status, 63);
++        lv_label_set_long_mode(status, LV_LABEL_LONG_CLIP);
++        lv_obj_set_style_text_align(status, LV_TEXT_ALIGN_RIGHT, 0);
++    }
+ 
+     lv_obj_t* rule = plain(ctx.panel);
+     lv_obj_set_pos(rule, 7, 23);
+diff --git a/components/osd/osd_default.c b/components/osd/osd_default.c
+index 2ade7e2..544adb6 100644
+--- a/components/osd/osd_default.c
++++ b/components/osd/osd_default.c
+@@ -1,6 +1,7 @@
+ #include "osd_default.h"
+ 
+ #include "battery.h"
++#include "color.h"
+ #include "menu_mgr.h"
+ #include "tab_shared.h"
+ #include "tab_list.h"
+@@ -90,7 +91,7 @@ static void CreateMenuStatus(lv_obj_t *const pScreen)
+         },
+         .Menu = &StatusList
+     };
+-    Tab_Status.Accent = lv_color_hex(0xF3CB76);
++    Tab_Status.Accent = lv_color_hex(kColor_MenuAccent);
+ 
+     if ((eResult = MenuMgr_AddTab(kTabID_Status, &Tab_Status)) != kOSD_Result_Ok)
+     {
+@@ -149,7 +150,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+         },
+         .Menu = &DisplayList,
+     };
+-    Tab_Display.Accent = lv_color_hex(0x82C7FF);
++    Tab_Display.Accent = lv_color_hex(kColor_MenuAccent);
+ 
+     if ((eResult = MenuMgr_AddTab(kTabID_Display, &Tab_Display)) != kOSD_Result_Ok)
+     {
+@@ -254,7 +255,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+         },
+         .Menu = &ControlsList,
+     };
+-    Tab_Controls.Accent = lv_color_hex(0x65DBC9);
++    Tab_Controls.Accent = lv_color_hex(kColor_MenuAccent);
+ 
+     OSD_Result_t eResult;
+ 
+@@ -343,7 +344,7 @@ static void CreateMenuPalette(lv_obj_t *const pScreen)
+ 
+     sys_dlist_init(&PaletteListGB.WidgetList);
+ 
+-    Tab_Palette.Accent = lv_color_hex(0xD5BBFB);
++    Tab_Palette.Accent = lv_color_hex(kColor_MenuAccent);
+ 
+     const char *PaletteStyleNames[kNumPalettes] = {
+         [kPalette_Default]   = "DEFAULT",
+@@ -408,7 +409,7 @@ static void CreateMenuColorTemp(lv_obj_t *const pScreen)
+ 
+     sys_dlist_init(&ColorTempList.WidgetList);
+ 
+-    Tab_ColorTemp.Accent = lv_color_hex(0xD5BBFB);
++    Tab_ColorTemp.Accent = lv_color_hex(kColor_MenuAccent);
+ 
+     ColorTempItem = (TabItem_t){
+         .Widget = {
+@@ -460,7 +461,7 @@ static void CreateMenuSystem(lv_obj_t *const pScreen)
+         },
+         .Menu = &SystemList,
+     };
+-    Tab_System.Accent = lv_color_hex(0xFFB384);
++    Tab_System.Accent = lv_color_hex(kColor_MenuAccent);
+ 
+     static TabItem_t Firmware = {
+         .Widget = {
+diff --git a/components/osd/status/brightness.c b/components/osd/status/brightness.c
+index 715eb68..87c6606 100644
+--- a/components/osd/status/brightness.c
++++ b/components/osd/status/brightness.c
+@@ -22,7 +22,7 @@ enum {
+     kBarWidth_px = 7,
+     kBarGap_px   = 1,
+ 
+-    kColorFilled = 0xFFFFFF,
++    kColorFilled = kColor_MenuText,
+ 
+     kNumBars = 8,
+ 

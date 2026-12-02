@@ -1,0 +1,1039 @@
+diff --git a/components/menu_mgr/menu_mgr.c b/components/menu_mgr/menu_mgr.c
+index 87b8eee..707462f 100644
+--- a/components/menu_mgr/menu_mgr.c
++++ b/components/menu_mgr/menu_mgr.c
+@@ -1,33 +1,33 @@
+ #include "menu_mgr.h"
+ 
+ #include "color.h"
+-#include "osd_shared.h"
+-#include "lvgl.h"
+ #include "esp_log.h"
+-#include "button.h"
+ 
+-#include <stddef.h>
+-#include <stdbool.h>
+-#include <stdint.h>
+-
+-LV_IMG_DECLARE(menu_controls);
+-
+-typedef struct MenuMgrCtx
+-{
+-    TabID_t eCurTab;
+-    MenuTab_t* pMenus[kNumTabIDs];
+-    lv_obj_t* pPanel;
+-} MenuMgrCtx_t;
++LV_IMG_DECLARE(img_chromatic_guide);
++
++typedef enum {
++    kPage_Home,
++    kPage_Display,
++    kPage_Controls,
++    kPage_Settings,
++} MenuPage_t;
++
++typedef struct {
++    const char* title;
++    MenuPage_t page;
++    TabID_t tab;
++} MenuLink_t;
++
++static const MenuLink_t HomeLinks[] = {
++    { "Quick settings", kPage_Settings, kTabID_Status },
++    { "Display", kPage_Display, kTabID_Display },
++    { "Controls", kPage_Controls, kTabID_Controls },
++    { "System", kPage_Settings, kTabID_System },
++};
+ 
+-static const struct {
+-    TabID_t id;
+-    const char* label;
+-} _Categories[] = {
+-    {kTabID_Status, "STATUS"},
+-    {kTabID_Display, "SCREEN"},
+-    {kTabID_Controls, "INPUT"},
+-    {kTabID_Palette, "COLORS"},
+-    {kTabID_System, "SYSTEM"},
++static const MenuLink_t DisplayLinks[] = {
++    { "Screen effects", kPage_Settings, kTabID_Display },
++    { "Game colors", kPage_Settings, kTabID_Palette },
+ };
+ 
+ enum {
+@@ -35,330 +35,368 @@ enum {
+     kPanelY = 7,
+     kPanelWidth = 144,
+     kPanelHeight = 106,
+-    kTabWidth = 26,
+-    kTabStride = 27,
+-    kTabX = 4,
+-    kTabY = 15,
+-    kTabHeight = 12,
+-    kHeaderRuleY = 29,
+-    kControlsGuideX = 27,
+-    kControlsGuideY = 42,
+-    kControlsGuideWidth = 40,
+-    kControlsGuideHeight = 64,
++    kLinkX = 7,
++    kLinkWidth = 128,
++    kLinkY = 29,
++    kLinkHeight = 15,
++    kLinkStride = 17,
++    kFootLeft = 9,
++    kFootRight = 110,
++    kFootY = 120,
+ };
+ 
+-static MenuMgrCtx_t _Ctx;
++typedef struct {
++    MenuPage_t page;
++    TabID_t tab;
++    uint8_t home_row, display_row, controls_row;
++    MenuTab_t* menus[kNumTabIDs];
++    lv_obj_t* panel;
++    lv_obj_t* hint;
++    lv_obj_t* back;
++    const char* shown_hint;
++} MenuMgrCtx_t;
++
++static MenuMgrCtx_t ctx;
+ static const char* TAG = "MenuMgr";
+-static OSD_Result_t MenuMgr_OnButton(const Button_t Button, const ButtonState_t State, void *arg);
+-static OSD_Result_t MenuMgr_Draw(void* arg);
+-static OSD_Result_t MenuMgr_OnTransition(void *arg);
+-static void MenuMgr_NextTab(void);
+-static void MenuMgr_PrevTab(void);
+-static bool MenuMgr_IsTabActive(TabID_t eID);
+-static TabID_t MenuMgr_FindNextActiveTab(TabID_t eFrom, bool forward);
+-
+-OSD_Result_t MenuMgr_Initialize(OSD_Widget_t* const pWidget, lv_obj_t *const pScreen)
++
++static bool tab_available(TabID_t tab)
+ {
+-    if (pScreen == NULL)
+-    {
+-        return kOSD_Result_Err_NullDataPtr;
+-    }
++    const MenuTab_t* menu = ctx.menus[tab];
++    return menu && (!menu->fnIsActive || menu->fnIsActive());
++}
+ 
+-    if (sys_dnode_is_linked(&pWidget->Node))
++static TabItem_t* control_item(unsigned row)
++{
++    TabCollection_t* list = ctx.menus[kTabID_Controls]->Menu;
++    sys_dnode_t* node = sys_dlist_peek_head(&list->WidgetList);
++    while (node && row)
+     {
+-        return kOSD_Result_Err_MenuAlreadyInit;
++        node = sys_dlist_peek_next(&list->WidgetList, node);
++        --row;
+     }
+-
+-    pWidget->fnDraw = MenuMgr_Draw;
+-    pWidget->fnOnButton = MenuMgr_OnButton;
+-    pWidget->fnOnTransition = MenuMgr_OnTransition;
+-
+-    _Ctx.eCurTab = kTabID_First;
+-
+-    return kOSD_Result_Ok;
++    return (TabItem_t*)node;
+ }
+ 
+-OSD_Result_t MenuMgr_AddTab(TabID_t eID, MenuTab_t *const pTab)
++static void clear_shell(void)
+ {
+-    if ((unsigned)eID >= kNumTabIDs)
+-    {
+-        return kOSD_Result_Err_InvalidTabID;
+-    }
++    if (ctx.panel) lv_obj_del(ctx.panel);
++    if (ctx.hint) lv_obj_del(ctx.hint);
++    if (ctx.back) lv_obj_del(ctx.back);
++    ctx.panel = ctx.hint = ctx.back = NULL;
++    ctx.shown_hint = NULL;
++}
+ 
+-    if (pTab == NULL)
++static OSD_Result_t clear_page(void* arg)
++{
++    (void)arg;
++    OSD_Result_t result = kOSD_Result_Ok;
++    if (ctx.page == kPage_Settings)
+     {
+-        return kOSD_Result_Err_NullDataPtr;
++        MenuTab_t* menu = ctx.menus[ctx.tab];
++        if (menu && menu->Widget.fnOnTransition)
++        {
++            result = menu->Widget.fnOnTransition(menu->Menu);
++        }
+     }
++    clear_shell();
++    return result;
++}
+ 
+-    if (_Ctx.pMenus[eID] != NULL)
+-    {
+-        return kOSD_Result_Err_MenuTabAlreadyInit;
+-    }
++static OSD_Result_t show_page(MenuPage_t page, TabID_t tab)
++{
++    const OSD_Result_t result = clear_page(NULL);
++    ctx.page = page;
++    ctx.tab = tab;
++    return result;
++}
+ 
+-    _Ctx.pMenus[eID] = pTab;
++static lv_obj_t* plain(lv_obj_t* parent)
++{
++    lv_obj_t* object = lv_obj_create(parent);
++    lv_obj_remove_style_all(object);
++    lv_obj_clear_flag(object, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++    return object;
++}
+ 
+-    return kOSD_Result_Ok;
++static lv_obj_t* label(lv_obj_t* parent, lv_style_t* style, const char* text, int x, int y)
++{
++    lv_obj_t* result = lv_label_create(parent);
++    lv_obj_add_style(result, style, 0);
++    lv_label_set_text_static(result, text);
++    lv_obj_set_pos(result, x, y);
++    return result;
+ }
+ 
+-static lv_obj_t* MenuMgr_CreatePanel(lv_obj_t* pScreen, TabID_t current, lv_color_t accent)
++static void draw_link(lv_obj_t* parent, unsigned index, uint8_t selected, const char* title,
++                     lv_color_t accent)
+ {
+-    lv_obj_t* pPanel = lv_obj_create(pScreen);
+-    lv_obj_remove_style_all(pPanel);
+-    lv_obj_clear_flag(pPanel, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+-    lv_obj_set_pos(pPanel, kPanelX, kPanelY);
+-    lv_obj_set_size(pPanel, kPanelWidth, kPanelHeight);
+-    lv_obj_set_style_bg_color(pPanel, lv_color_hex(kColor_MenuPanel), 0);
+-    lv_obj_set_style_bg_opa(pPanel, LV_OPA_COVER, 0);
+-    lv_obj_set_style_border_color(pPanel, lv_color_hex(kColor_MenuBorder), 0);
+-    lv_obj_set_style_border_width(pPanel, 1, 0);
+-    lv_obj_set_style_radius(pPanel, 4, 0);
+-
+-    lv_obj_t* pTitle = lv_label_create(pPanel);
+-    lv_obj_add_style(pTitle, OSD_GetStyleTextWhite(), 0);
+-    lv_obj_set_style_text_color(pTitle, lv_color_hex(kColor_MenuTitle), 0);
+-    lv_label_set_text_static(pTitle, "CHROMAWHEATIE");
+-    lv_obj_set_pos(pTitle, 7, 4);
+-
+-    lv_obj_t* pRule = lv_obj_create(pPanel);
+-    lv_obj_remove_style_all(pRule);
+-    lv_obj_clear_flag(pRule, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+-    lv_obj_set_pos(pRule, kTabX, kHeaderRuleY);
+-    lv_obj_set_size(pRule, kPanelWidth - 2 * (kTabX + 1), 1);
+-    lv_obj_set_style_bg_color(pRule, lv_color_hex(kColor_MenuBorder), 0);
+-    lv_obj_set_style_bg_opa(pRule, LV_OPA_COVER, 0);
+-
+-    if (current == kTabID_Controls)
++    const int y = kLinkY + index * kLinkStride;
++    lv_obj_t* row = plain(parent);
++    lv_obj_set_pos(row, kLinkX, y);
++    lv_obj_set_size(row, kLinkWidth, kLinkHeight);
++    lv_obj_set_style_radius(row, 3, 0);
++    if (selected == index)
+     {
+-        // Keep the controller artwork at its stock coordinates, where the
+-        // D-pad and hotkey widgets draw their per-button highlights.
+-        lv_obj_t* pGuide = lv_obj_create(pPanel);
+-        lv_obj_remove_style_all(pGuide);
+-        lv_obj_clear_flag(pGuide, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+-        lv_obj_set_pos(pGuide, kControlsGuideX - kPanelX - 1, kControlsGuideY - kPanelY - 1);
+-        lv_obj_set_size(pGuide, kControlsGuideWidth, kControlsGuideHeight);
+-
+-        lv_obj_t* pController = lv_img_create(pGuide);
+-        lv_img_set_src(pController, &menu_controls);
+-        lv_obj_set_pos(pController, kPanelX - kControlsGuideX, kPanelY - kControlsGuideY);
++        lv_obj_set_style_bg_color(row, lv_color_hex(kColor_MenuFocus), 0);
++        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
++        lv_obj_set_style_border_color(row, accent, 0);
++        lv_obj_set_style_border_width(row, 1, 0);
++        lv_obj_t* tick = plain(row);
++        lv_obj_set_pos(tick, 0, 1);
++        lv_obj_set_size(tick, 2, 11);
++        lv_obj_set_style_bg_color(tick, accent, 0);
++        lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
+     }
++    label(row, OSD_GetStyleTextWhite_L(), title, 7, selected == index ? -1 : 0);
++    lv_obj_t* arrow = label(row, OSD_GetStyleTextWhite(), ">", 118, selected == index ? 2 : 3);
++    lv_obj_set_style_text_color(arrow, selected == index ? accent : lv_color_hex(kColor_MenuMuted), 0);
++}
+ 
+-    // Game Boy palettes and GBC color temperature share one visible category.
+-    const TabID_t selected = (current == kTabID_ColorTemp) ? kTabID_Palette : current;
+-    for (size_t i = 0; i < ARRAY_SIZE(_Categories); ++i)
++static const char* page_title(void)
++{
++    switch (ctx.page)
+     {
+-        const lv_coord_t x = kTabX + (lv_coord_t)i * kTabStride;
+-        const bool isSelected = _Categories[i].id == selected;
+-
+-        if (isSelected)
+-        {
+-            lv_obj_t* pFocus = lv_obj_create(pPanel);
+-            lv_obj_remove_style_all(pFocus);
+-            lv_obj_clear_flag(pFocus, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+-            lv_obj_set_pos(pFocus, x, kTabY);
+-            lv_obj_set_size(pFocus, kTabWidth, kTabHeight);
+-            lv_obj_set_style_radius(pFocus, 3, 0);
+-            lv_obj_set_style_border_color(pFocus, accent, 0);
+-            lv_obj_set_style_border_width(pFocus, 1, 0);
+-            lv_obj_set_style_bg_color(pFocus, lv_color_hex(kColor_MenuFocus), 0);
+-            lv_obj_set_style_bg_opa(pFocus, LV_OPA_COVER, 0);
+-        }
+-
+-        lv_obj_t* pLabel = lv_label_create(pPanel);
+-        lv_obj_add_style(pLabel, isSelected ? OSD_GetStyleTextWhite() : OSD_GetStyleTextGrey(), 0);
+-        lv_obj_set_width(pLabel, kTabWidth);
+-        lv_obj_set_style_text_align(pLabel, LV_TEXT_ALIGN_CENTER, 0);
+-        lv_label_set_long_mode(pLabel, LV_LABEL_LONG_CLIP);
+-        lv_label_set_text_static(pLabel, _Categories[i].label);
+-        lv_obj_set_pos(pLabel, x, kTabY + 2);
++        case kPage_Home: return "NOW PLAYING";
++        case kPage_Display: return "Display";
++        case kPage_Controls: return "Controls";
++        case kPage_Settings:
++            switch (ctx.tab)
++            {
++                case kTabID_Status: return "Quick settings";
++                case kTabID_Display: return "Screen effects";
++                case kTabID_Controls:
++                    return ctx.menus[kTabID_Controls]->Menu->pCurrent->Widget.Name;
++                case kTabID_Palette: return "Game colors";
++                case kTabID_ColorTemp: return "Color temperature";
++                case kTabID_System: return "System";
++                default: break;
++            }
++            break;
+     }
++    return "";
++}
+ 
+-    return pPanel;
++static lv_color_t page_accent(void)
++{
++    if (ctx.page == kPage_Settings) return ctx.menus[ctx.tab]->Accent;
++    if (ctx.page == kPage_Display) return ctx.menus[kTabID_Display]->Accent;
++    if (ctx.page == kPage_Controls) return ctx.menus[kTabID_Controls]->Accent;
++    return lv_color_hex(kColor_MenuTitle);
+ }
+ 
+-static OSD_Result_t MenuMgr_Draw(void* arg)
++static const char* left_hint(void)
+ {
+-    if (arg == NULL)
++    if (ctx.page != kPage_Settings) return "A OPEN";
++    switch (ctx.menus[ctx.tab]->Menu->pCurrent->Action)
+     {
+-        return kOSD_Result_Err_NullDataPtr;
++        case kTabAction_Adjust: return "< > ADJ";
++        case kTabAction_Change: return "A CHANGE";
++        case kTabAction_View: return "A VIEW";
++        case kTabAction_Save: return "A SAVE";
++        case kTabAction_Read: return "";
+     }
++    return "";
++}
+ 
+-    lv_obj_t *const pScreen = (lv_obj_t*)arg;
+-
+-    const TabID_t eID = _Ctx.eCurTab;
+-
+-    if ((unsigned)eID >= kNumTabIDs)
++static void create_shell(lv_obj_t* screen)
++{
++    const lv_color_t accent = page_accent();
++    ctx.panel = plain(screen);
++    lv_obj_set_pos(ctx.panel, kPanelX, kPanelY);
++    lv_obj_set_size(ctx.panel, kPanelWidth, kPanelHeight);
++    lv_obj_set_style_bg_color(ctx.panel, lv_color_hex(kColor_MenuPanel), 0);
++    lv_obj_set_style_bg_opa(ctx.panel, LV_OPA_COVER, 0);
++    lv_obj_set_style_border_color(ctx.panel, lv_color_hex(kColor_MenuBorder), 0);
++    lv_obj_set_style_border_width(ctx.panel, 1, 0);
++    lv_obj_set_style_radius(ctx.panel, 4, 0);
++
++    lv_obj_t* title = label(ctx.panel, OSD_GetStyleTextWhite_L(), page_title(), 7, 5);
++    lv_obj_set_style_text_color(title, accent, 0);
++
++    lv_obj_t* rule = plain(ctx.panel);
++    lv_obj_set_pos(rule, 7, 23);
++    lv_obj_set_size(rule, 128, 1);
++    lv_obj_set_style_bg_color(rule, lv_color_hex(kColor_MenuBorder), 0);
++    lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
++
++    if (ctx.page == kPage_Home)
+     {
+-        return kOSD_Result_Err_InvalidTabID;
++        for (unsigned i = 0; i < ARRAY_SIZE(HomeLinks); ++i)
++        {
++            draw_link(ctx.panel, i, ctx.home_row, HomeLinks[i].title, accent);
++        }
+     }
+-
+-    MenuTab_t *const pTab = _Ctx.pMenus[eID];
+-    if (pTab == NULL)
++    else if (ctx.page == kPage_Display)
+     {
+-        return kOSD_Result_Err_NullDataPtr;
++        for (unsigned i = 0; i < ARRAY_SIZE(DisplayLinks); ++i)
++        {
++            draw_link(ctx.panel, i, ctx.display_row, DisplayLinks[i].title, accent);
++        }
+     }
+-
+-    if (_Ctx.pPanel == NULL)
++    else if (ctx.page == kPage_Controls)
+     {
+-        _Ctx.pPanel = MenuMgr_CreatePanel(pScreen, eID, pTab->Accent);
++        const TabCollection_t* list = ctx.menus[kTabID_Controls]->Menu;
++        unsigned i = 0;
++        sys_dnode_t* node;
++        SYS_DLIST_FOR_EACH_NODE(&list->WidgetList, node)
++        {
++            const TabItem_t* item = (const TabItem_t*)node;
++            draw_link(ctx.panel, i++, ctx.controls_row, item->Widget.Name, accent);
++        }
+     }
+-
+-    if (pTab->Widget.fnDraw != NULL)
++    else if (ctx.tab == kTabID_Controls)
+     {
+-        Tab_DrawCtx_t Ctx = { pTab->Menu, pScreen, pTab->Accent };
+-        pTab->Widget.fnDraw(&Ctx);
++        // Keep the original coordinates for the D-pad and hotkey highlights.
++        lv_obj_t* guide = lv_img_create(ctx.panel);
++        lv_img_set_src(guide, &img_chromatic_guide);
++        lv_obj_set_pos(guide, 27 - kPanelX - 1, 42 - kPanelY - 1);
+     }
+ 
+-    return kOSD_Result_Ok;
++    ctx.hint = label(screen, OSD_GetStyleTextWhite(), "", kFootLeft, kFootY);
++    ctx.back = label(screen, OSD_GetStyleTextGrey(),
++                     ctx.page == kPage_Home ? "MENU PLAY" : "B BACK", kFootRight, kFootY);
++    lv_obj_set_width(ctx.back, 41);
++    lv_obj_set_style_text_align(ctx.back, LV_TEXT_ALIGN_RIGHT, 0);
+ }
+ 
+-static OSD_Result_t MenuMgr_OnButton(const Button_t Button, const ButtonState_t State, void *arg)
++static OSD_Result_t draw(void* arg)
+ {
+-    (void)arg;
+-
+-    const TabID_t eID = _Ctx.eCurTab;
++    if (!arg) return kOSD_Result_Err_NullDataPtr;
++    if (!ctx.panel) create_shell(arg);
+ 
+-    if ((unsigned)eID >= kNumTabIDs)
++    const char* hint = left_hint();
++    if (hint != ctx.shown_hint)
+     {
+-        return kOSD_Result_Err_InvalidTabID;
++        lv_label_set_text_static(ctx.hint, hint);
++        ctx.shown_hint = hint;
+     }
++    if (ctx.page != kPage_Settings) return kOSD_Result_Ok;
+ 
+-    MenuTab_t *const pTab = _Ctx.pMenus[eID];
+-    if (pTab == NULL)
++    MenuTab_t* menu = ctx.menus[ctx.tab];
++    if (ctx.tab == kTabID_Controls)
+     {
+-        ESP_LOGE(TAG, "no tab in %s", __func__ );
+-        return kOSD_Result_Err_NullDataPtr;
++        TabItem_t* item = menu->Menu->pCurrent;
++        return item->Widget.fnDraw ? item->Widget.fnDraw(arg) : kOSD_Result_Ok;
+     }
++    Tab_DrawCtx_t draw_ctx = { menu->Menu, arg, menu->Accent };
++    return menu->Widget.fnDraw ? menu->Widget.fnDraw(&draw_ctx) : kOSD_Result_Ok;
++}
+ 
+-    switch (Button)
++static OSD_Result_t go_back(void)
++{
++    if (ctx.page == kPage_Home) return kOSD_Result_Ok;
++    if (ctx.page == kPage_Settings)
+     {
+-        // Fall-through
+-        case kButton_B:
+-        case kButton_A:
+-        case kButton_Down:
+-        case kButton_Up:
+-            if (pTab->Widget.fnOnButton != NULL)
+-            {
+-                const OSD_Result_t eResult = pTab->Widget.fnOnButton(Button, State, pTab->Menu);
+-
+-                if (eResult != kOSD_Result_Ok)
+-                {
+-                    ESP_LOGE(TAG, "%s OnButton call failed with %d", pTab->Widget.Name, eResult);
+-                }
+-            }
+-            break;
+-        case kButton_Left:
+-            if (State == kButtonState_Pressed)
+-            {
+-                MenuMgr_PrevTab();
+-            }
+-            break;
+-        case kButton_Right:
+-            if (State == kButtonState_Pressed)
+-            {
+-                MenuMgr_NextTab();
+-            }
+-            break;
+-        default:
+-            break;
++        switch (ctx.tab)
++        {
++            case kTabID_Display:
++            case kTabID_Palette:
++            case kTabID_ColorTemp: return show_page(kPage_Display, kTabID_Display);
++            case kTabID_Controls: return show_page(kPage_Controls, kTabID_Controls);
++            default: break;
++        }
+     }
+-
+-    return kOSD_Result_Ok;
++    return show_page(kPage_Home, kTabID_Status);
+ }
+ 
+-static void MenuMgr_NextTab(void)
++static OSD_Result_t open_link(void)
+ {
+-    const TabID_t eNextID = MenuMgr_FindNextActiveTab(_Ctx.eCurTab, true);
+-
+-    if (eNextID == _Ctx.eCurTab)
++    if (ctx.page == kPage_Controls)
+     {
+-        return;
++        TabItem_t* item = control_item(ctx.controls_row);
++        if (!item) return kOSD_Result_Err_NullDataPtr;
++        ctx.menus[kTabID_Controls]->Menu->pCurrent = item;
++        return show_page(kPage_Settings, kTabID_Controls);
+     }
+-
+-    // Clean up the old tab data
+-    (void)MenuMgr_OnTransition(NULL);
+-    _Ctx.eCurTab = eNextID;
++    const MenuLink_t* link = ctx.page == kPage_Home ? &HomeLinks[ctx.home_row] :
++                                                    &DisplayLinks[ctx.display_row];
++    TabID_t tab = link->tab;
++    if (tab == kTabID_Palette && tab_available(kTabID_ColorTemp)) tab = kTabID_ColorTemp;
++    if (!tab_available(tab)) return kOSD_Result_Err_InvalidTabID;
++    return show_page(link->page, tab);
+ }
+ 
+-static void MenuMgr_PrevTab(void)
++static void move_link(bool down)
+ {
+-    const TabID_t ePrevID = MenuMgr_FindNextActiveTab(_Ctx.eCurTab, false);
+-
+-    if (ePrevID == _Ctx.eCurTab)
++    uint8_t* row = &ctx.home_row;
++    unsigned count = ARRAY_SIZE(HomeLinks);
++    if (ctx.page == kPage_Display)
+     {
+-        return;
++        row = &ctx.display_row;
++        count = ARRAY_SIZE(DisplayLinks);
+     }
+-
+-    // Clean up the old tab data
+-    (void)MenuMgr_OnTransition(NULL);
+-    _Ctx.eCurTab = ePrevID;
++    else if (ctx.page == kPage_Controls)
++    {
++        row = &ctx.controls_row;
++        count = sys_dlist_len(&ctx.menus[kTabID_Controls]->Menu->WidgetList);
++    }
++    if (!count) return;
++    *row = (*row + (down ? 1 : count - 1)) % count;
++    clear_shell();
+ }
+ 
+-static bool MenuMgr_IsTabActive(TabID_t eID)
++static OSD_Result_t on_settings_button(Button_t button)
+ {
+-    if ((unsigned)eID >= kNumTabIDs)
++    MenuTab_t* menu = ctx.menus[ctx.tab];
++    TabItem_t* item = menu->Menu->pCurrent;
++    if (button == kButton_Left || button == kButton_Right)
+     {
+-        return false;
++        if (item->Action != kTabAction_Adjust) return kOSD_Result_Ok;
++        button = button == kButton_Left ? kButton_B : kButton_A;
+     }
+-
+-    MenuTab_t *const pTab = _Ctx.pMenus[eID];
+-    if (pTab == NULL)
++    else if (button == kButton_A)
+     {
+-        return false;
++        if (item->Action == kTabAction_Read) return kOSD_Result_Ok;
+     }
+-
+-    if (pTab->fnIsActive == NULL)
++    else if (button != kButton_Up && button != kButton_Down)
+     {
+-        return true;
++        return kOSD_Result_Ok;
+     }
+ 
+-    return pTab->fnIsActive();
+-}
+-
+-static TabID_t MenuMgr_FindNextActiveTab(TabID_t eFrom, bool forward)
+-{
+-    TabID_t eCandidate = eFrom;
+-
+-    for (size_t i = 0; i < kNumTabIDs; i++)
++    if (ctx.tab == kTabID_Controls)
+     {
+-        if (forward)
+-        {
+-            eCandidate = (eCandidate + 1 >= kNumTabIDs) ? kTabID_First : eCandidate + 1;
+-        }
+-        else
+-        {
+-            eCandidate = ((signed)eCandidate - 1 < 0) ? kTabID_Last : eCandidate - 1;
+-        }
+-
+-        if (MenuMgr_IsTabActive(eCandidate))
+-        {
+-            return eCandidate;
+-        }
++        return item->Widget.fnOnButton ?
++            item->Widget.fnOnButton(button, kButtonState_Pressed, menu->Menu) : kOSD_Result_Ok;
+     }
+-
+-    return eFrom;
++    return menu->Widget.fnOnButton ?
++        menu->Widget.fnOnButton(button, kButtonState_Pressed, menu->Menu) : kOSD_Result_Ok;
+ }
+ 
+-static OSD_Result_t MenuMgr_OnTransition(void *arg)
++static OSD_Result_t on_button(Button_t button, ButtonState_t state, void* arg)
+ {
+-    (void) arg;
+-    OSD_Result_t eResult = kOSD_Result_Ok;
+-
+-    MenuTab_t *const pTab = _Ctx.pMenus[_Ctx.eCurTab];
+-
+-    if (pTab->Widget.fnOnTransition != NULL)
++    (void)arg;
++    if (state != kButtonState_Pressed) return kOSD_Result_Ok;
++    if (button == kButton_MenuEn || button == kButton_MenuEnAlt)
+     {
+-        eResult = pTab->Widget.fnOnTransition(pTab->Menu);
+-        if (eResult != kOSD_Result_Ok)
+-        {
+-            ESP_LOGE(TAG, "%s OnTransition failed with %d", pTab->Widget.Name, eResult);
+-        }
++        ctx.home_row = 0;
++        return show_page(kPage_Home, kTabID_Status);
+     }
+-
+-    if (_Ctx.pPanel != NULL)
++    if (button == kButton_B) return go_back();
++    if (ctx.page == kPage_Settings) return on_settings_button(button);
++    if (button == kButton_A) return open_link();
++    if (button == kButton_Up || button == kButton_Down)
+     {
+-        lv_obj_del(_Ctx.pPanel);
+-        _Ctx.pPanel = NULL;
++        move_link(button == kButton_Down);
+     }
++    return kOSD_Result_Ok;
++}
+ 
+-    return eResult;
++OSD_Result_t MenuMgr_Initialize(OSD_Widget_t* const widget, lv_obj_t* const screen)
++{
++    if (!screen || !widget) return kOSD_Result_Err_NullDataPtr;
++    if (sys_dnode_is_linked(&widget->Node)) return kOSD_Result_Err_MenuAlreadyInit;
++    widget->fnDraw = draw;
++    widget->fnOnButton = on_button;
++    widget->fnOnTransition = clear_page;
++    return kOSD_Result_Ok;
++}
++
++OSD_Result_t MenuMgr_AddTab(TabID_t tab, MenuTab_t* const menu)
++{
++    if ((unsigned)tab >= kNumTabIDs) return kOSD_Result_Err_InvalidTabID;
++    if (!menu) return kOSD_Result_Err_NullDataPtr;
++    if (ctx.menus[tab]) return kOSD_Result_Err_MenuTabAlreadyInit;
++    ctx.menus[tab] = menu;
++    ESP_LOGD(TAG, "Registered %s", menu->Widget.Name);
++    return kOSD_Result_Ok;
+ }
+diff --git a/components/osd/osd_default.c b/components/osd/osd_default.c
+index 3fee6f9..2ade7e2 100644
+--- a/components/osd/osd_default.c
++++ b/components/osd/osd_default.c
+@@ -4,7 +4,6 @@
+ #include "menu_mgr.h"
+ #include "tab_shared.h"
+ #include "tab_list.h"
+-#include "tab_dots.h"
+ #include "tab_table.h"
+ #include "status/fw.h"
+ #include "status/brightness.h"
+@@ -106,6 +105,7 @@ static void CreateMenuStatus(lv_obj_t *const pScreen)
+             .fnOnTransition = Brightness_OnTransition,
+             .fnOnButton = Brightness_OnButton,
+         },
++        .Action = kTabAction_Adjust,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &Brightness, pScreen)) != kOSD_Result_Ok)
+@@ -121,6 +121,7 @@ static void CreateMenuStatus(lv_obj_t *const pScreen)
+             .fnOnButton = SilentMode_OnButton,
+             .fnOnTransition = SilentMode_OnTransition,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &SilentMode, pScreen)) != kOSD_Result_Ok)
+@@ -163,6 +164,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+             .fnOnButton = FrameBlend_OnButton,
+             .fnOnTransition = FrameBlend_OnTransition,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &FrameBlending, pScreen)) != kOSD_Result_Ok)
+@@ -179,6 +181,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+             .fnOnButton = ColorCorrectLCD_OnButton,
+             .fnOnTransition = ColorCorrectLCD_OnTransition,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &ColorCorrection_LCD, pScreen)) != kOSD_Result_Ok)
+@@ -195,6 +198,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+             .fnOnButton = ColorCorrectUSB_OnButton,
+             .fnOnTransition = ColorCorrectUSB_OnTransition,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &ColorCorrection_USB, pScreen)) != kOSD_Result_Ok)
+@@ -210,6 +214,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+             .fnOnButton = ScreenTransitCtl_OnButton,
+             .fnOnTransition = ScreenTransitCtl_OnTransition,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &ScreenTransitCtl, pScreen)) != kOSD_Result_Ok)
+@@ -225,6 +230,7 @@ static void CreateMenuDisplay(lv_obj_t *const pScreen)
+             .fnOnButton = LowBattIconCtl_OnButton,
+             .fnOnTransition = LowBattIconCtl_OnTransition,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &LowBattIconCtl, pScreen)) != kOSD_Result_Ok)
+@@ -243,9 +249,8 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+     static MenuTab_t Tab_Controls = {
+         .Widget = {
+             .Name = "MenuControls",
+-            .fnDraw = TabDot_Draw,
+             .fnOnButton = Tab_OnButton,
+-            .fnOnTransition =  TabDot_OnTransition,
++            .fnOnTransition = TabList_OnTransition,
+         },
+         .Menu = &ControlsList,
+     };
+@@ -255,11 +260,12 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t DPad = {
+         .Widget = {
+-            .Name = "D-PAD",
++            .Name = "D-pad mode",
+             .fnDraw = DPadCtl_Draw,
+             .fnOnTransition = DPadCtl_OnTransition,
+             .fnOnButton = DPadCtl_OnButton,
+         },
++        .Action = kTabAction_Change,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &DPad, pScreen)) != kOSD_Result_Ok)
+@@ -270,7 +276,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t HotKeysBrightness = {
+         .Widget = {
+-            .Name = "BRIGHTNESS KEY",
++            .Name = "Brightness key",
+             .fnDraw = HotKeys_DrawBrightness,
+             .fnOnTransition = HotKeys_OnTransition,
+         },
+@@ -284,7 +290,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t HotKeysColorTemp = {
+         .Widget = {
+-            .Name = "PALETTE KEY",
++            .Name = "Color key",
+             .fnDraw = HotKeys_DrawColorTemp,
+             .fnOnTransition = HotKeys_OnTransition,
+         },
+@@ -298,7 +304,7 @@ static void CreateMenuControls(lv_obj_t *const pScreen)
+ 
+     static TabItem_t HotKeysResetEmu = {
+         .Widget = {
+-            .Name = "RESET KEY",
++            .Name = "Reset key",
+             .fnDraw = HotKeys_DrawResetEmulation,
+             .fnOnTransition = HotKeys_OnTransition,
+         },
+@@ -366,6 +372,7 @@ static void CreateMenuPalette(lv_obj_t *const pScreen)
+                 .fnOnButton = Style_OnButton,
+                 .fnOnTransition = Style_OnTransition,
+             },
++            .Action = kTabAction_Save,
+         };
+ 
+         if ((eResult = Tab_AddItem(&PaletteListGB, &PaletteOpts[ID], pScreen)) != kOSD_Result_Ok)
+@@ -410,6 +417,7 @@ static void CreateMenuColorTemp(lv_obj_t *const pScreen)
+             .fnOnButton = GBCColorTemp_OnButton,
+             .fnOnTransition = GBCColorTemp_OnTransition,
+         },
++        .Action = kTabAction_Adjust,
+     };
+ 
+     if ((eResult = Tab_AddItem(&ColorTempList, &ColorTempItem, pScreen)) != kOSD_Result_Ok)
+@@ -461,6 +469,7 @@ static void CreateMenuSystem(lv_obj_t *const pScreen)
+             .fnOnTransition = Firmware_OnTransition,
+             .fnOnButton = Firmware_OnButton,
+         },
++        .Action = kTabAction_View,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &Firmware, pScreen)) != kOSD_Result_Ok)
+@@ -476,6 +485,7 @@ static void CreateMenuSystem(lv_obj_t *const pScreen)
+             .fnOnButton = PlayerNum_OnButton,
+             .fnOnTransition = PlayerNum_OnTransition,
+         },
++        .Action = kTabAction_Adjust,
+     };
+ 
+     if ((eResult = Tab_AddItem(pList, &PlayerNum, pScreen)) != kOSD_Result_Ok)
+diff --git a/components/osd/palette/gbc_color_temp.c b/components/osd/palette/gbc_color_temp.c
+index ba3af0c..acc4f57 100644
+--- a/components/osd/palette/gbc_color_temp.c
++++ b/components/osd/palette/gbc_color_temp.c
+@@ -84,14 +84,14 @@ OSD_Result_t GBCColorTemp_Draw(void* arg)
+     {
+         _Ctx.pLabelB = lv_label_create(pScreen);
+         lv_obj_add_style(_Ctx.pLabelB, OSD_GetStyleTextWhite(), 0);
+-        lv_label_set_text_static(_Ctx.pLabelB, "B");
++        lv_label_set_text_static(_Ctx.pLabelB, "<");
+     }
+ 
+     if (_Ctx.pLabelA == NULL)
+     {
+         _Ctx.pLabelA = lv_label_create(pScreen);
+         lv_obj_add_style(_Ctx.pLabelA, OSD_GetStyleTextWhite(), 0);
+-        lv_label_set_text_static(_Ctx.pLabelA, "A");
++        lv_label_set_text_static(_Ctx.pLabelA, ">");
+     }
+ 
+     lv_label_set_text_static(_Ctx.pLabel, kTempLabels[_Ctx.Level]);
+diff --git a/components/osd/status/brightness.c b/components/osd/status/brightness.c
+index 4807e76..715eb68 100644
+--- a/components/osd/status/brightness.c
++++ b/components/osd/status/brightness.c
+@@ -1,4 +1,5 @@
+ #include "brightness.h"
++#include "color.h"
+ 
+ #include "line.h"
+ #include "osd_shared.h"
+@@ -34,8 +35,6 @@ enum {
+     kNoPartialFound = -1,
+ };
+ 
+-LV_IMG_DECLARE(img_brightness);
+-
+ static const char* TAG = "bright";
+ 
+ static Line_t _bars[kNumBars] = {
+@@ -50,7 +49,7 @@ static Line_t _bars[kNumBars] = {
+ };
+ 
+ typedef struct Brightness {
+-    lv_obj_t* pBrightImgObj;
++    lv_obj_t* pGauge;
+     int8_t BrightnessLevel;
+     bool LowPowerOverride;
+     lv_obj_t* pLowPwrWarnObj;
+@@ -80,15 +79,26 @@ OSD_Result_t Brightness_Draw(void* arg)
+ 
+     lv_obj_t *const pScreen = (lv_obj_t *const) arg;
+ 
+-    if (_Ctx.pBrightImgObj == NULL)
++    if (_Ctx.pGauge == NULL)
+     {
+-        _Ctx.pBrightImgObj = lv_img_create(pScreen);
+-        lv_obj_align(_Ctx.pBrightImgObj, LV_ALIGN_CENTER, 29, -2);
++        _Ctx.pGauge = lv_obj_create(pScreen);
++        lv_obj_remove_style_all(_Ctx.pGauge);
++        lv_obj_clear_flag(_Ctx.pGauge, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_set_pos(_Ctx.pGauge, kLevelOffsetX_px - kBarWidth_px / 2, kLevelOffsetY_px);
++        lv_obj_set_size(_Ctx.pGauge, kNumBars * (kBarWidth_px + kBarGap_px),
++                        kLevelEndPosY_px - kLevelOffsetY_px + 1);
++        for (unsigned i = 0; i < kNumBars; ++i)
++        {
++            lv_obj_t* bar = lv_obj_create(_Ctx.pGauge);
++            lv_obj_remove_style_all(bar);
++            lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++            lv_obj_set_pos(bar, i * (kBarWidth_px + kBarGap_px), 0);
++            lv_obj_set_size(bar, kBarWidth_px, kLevelEndPosY_px - kLevelOffsetY_px + 1);
++            lv_obj_set_style_bg_color(bar, lv_color_hex(kColor_MenuBorder), 0);
++            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
++        }
+     }
+ 
+-    // Draw the brightness image indicating no brightness
+-    lv_img_set_src(_Ctx.pBrightImgObj, &img_brightness);
+-
+     static uint8_t PrevBrightness = 0;
+     const bool RecalculateBars = (_Ctx.BrightnessLevel != PrevBrightness);
+     PrevBrightness = _Ctx.BrightnessLevel;
+@@ -278,10 +288,10 @@ OSD_Result_t Brightness_OnTransition(void* arg)
+ {
+     (void)(arg);
+ 
+-    if (_Ctx.pBrightImgObj != NULL)
++    if (_Ctx.pGauge != NULL)
+     {
+-        lv_obj_del(_Ctx.pBrightImgObj);
+-        _Ctx.pBrightImgObj = NULL;
++        lv_obj_del(_Ctx.pGauge);
++        _Ctx.pGauge = NULL;
+     }
+ 
+     if (_Ctx.pLowPwrWarnObj != NULL)
+diff --git a/components/osd/system/player_num.c b/components/osd/system/player_num.c
+index e320e70..80aa8e6 100644
+--- a/components/osd/system/player_num.c
++++ b/components/osd/system/player_num.c
+@@ -1,4 +1,4 @@
+-#include "silent.h"
++#include "player_num.h"
+ 
+ #include "esp_log.h"
+ #include "osd_shared.h"
+@@ -6,10 +6,6 @@
+ #include "mutex.h"
+ #include "settings.h"
+ 
+-LV_IMG_DECLARE(jk_dot_k14);
+-LV_IMG_DECLARE(img_a_right);
+-LV_IMG_DECLARE(img_b_left);
+-
+ enum {
+     kMinPlayerNum = 1,
+     kMaxPlayerNum = 8,
+@@ -17,17 +13,17 @@ enum {
+     kMsgStateX_px = 105,
+     kMsgStateY_px = 63,
+ 
+-    kImgBLeftStateX_px = 80,
+-    kImgBLeftStateY_px = 63,
++    kLeftLabelX_px = 80,
++    kLeftLabelY_px = 63,
+ 
+-    kImgARightStateX_px = 131,
+-    kImgARightStateY_px = 63,
++    kRightLabelX_px = 131,
++    kRightLabelY_px = 63,
+ };
+ 
+ typedef struct PlayerNum {
+     lv_obj_t* pMsgStateObj;
+-    lv_obj_t* pImgARightObj;
+-    lv_obj_t* pImgBLeftObj;
++    lv_obj_t* pRightLabel;
++    lv_obj_t* pLeftLabel;
+     uint8_t Number;
+     fnOnUpdateCb_t fnOnUpdateCb;
+ } PlayerNum_t;
+@@ -56,24 +52,26 @@ OSD_Result_t PlayerNum_Draw(void* arg)
+         lv_obj_align(_Ctx.pMsgStateObj, LV_ALIGN_TOP_LEFT, kMsgStateX_px, kMsgStateY_px);
+     }
+ 
+-    if (_Ctx.pImgBLeftObj == NULL)
++    if (_Ctx.pLeftLabel == NULL)
+     {
+-        _Ctx.pImgBLeftObj = lv_img_create(pScreen);
+-        lv_obj_align(_Ctx.pImgBLeftObj, LV_ALIGN_TOP_LEFT, kImgBLeftStateX_px, kImgBLeftStateY_px);
+-        lv_img_set_src(_Ctx.pImgBLeftObj, &img_b_left);
++        _Ctx.pLeftLabel = lv_label_create(pScreen);
++        lv_obj_add_style(_Ctx.pLeftLabel, OSD_GetStyleTextWhite_L(), 0);
++        lv_obj_align(_Ctx.pLeftLabel, LV_ALIGN_TOP_LEFT, kLeftLabelX_px, kLeftLabelY_px);
++        lv_label_set_text_static(_Ctx.pLeftLabel, "<");
+     }
+ 
+-    if (_Ctx.pImgARightObj == NULL)
++    if (_Ctx.pRightLabel == NULL)
+     {
+-        _Ctx.pImgARightObj = lv_img_create(pScreen);
+-        lv_obj_align(_Ctx.pImgARightObj, LV_ALIGN_TOP_LEFT, kImgARightStateX_px, kImgARightStateY_px);
+-        lv_img_set_src(_Ctx.pImgARightObj, &img_a_right);
++        _Ctx.pRightLabel = lv_label_create(pScreen);
++        lv_obj_add_style(_Ctx.pRightLabel, OSD_GetStyleTextWhite_L(), 0);
++        lv_obj_align(_Ctx.pRightLabel, LV_ALIGN_TOP_LEFT, kRightLabelX_px, kRightLabelY_px);
++        lv_label_set_text_static(_Ctx.pRightLabel, ">");
+     }
+ 
+     lv_label_set_text_fmt(_Ctx.pMsgStateObj, "%u", _Ctx.Number);
+     lv_obj_move_foreground(_Ctx.pMsgStateObj);
+-    lv_obj_move_foreground(_Ctx.pImgARightObj);
+-    lv_obj_move_foreground(_Ctx.pImgBLeftObj);
++    lv_obj_move_foreground(_Ctx.pRightLabel);
++    lv_obj_move_foreground(_Ctx.pLeftLabel);
+ 
+     return kOSD_Result_Ok;
+ }
+@@ -134,8 +132,8 @@ OSD_Result_t PlayerNum_OnTransition(void* arg)
+ 
+     lv_obj_t** ToDelete[] = {
+         &_Ctx.pMsgStateObj,
+-        &_Ctx.pImgARightObj,
+-        &_Ctx.pImgBLeftObj,
++        &_Ctx.pRightLabel,
++        &_Ctx.pLeftLabel,
+     };
+ 
+     for (size_t i = 0; i < ARRAY_SIZE(ToDelete); i++)
+diff --git a/components/tab/tab_shared.h b/components/tab/tab_shared.h
+index 258ccf3..9b8b609 100644
+--- a/components/tab/tab_shared.h
++++ b/components/tab/tab_shared.h
+@@ -3,9 +3,18 @@
+ #include "osd_shared.h"
+ #include "lvgl.h"
+ 
++typedef enum {
++    kTabAction_Read,
++    kTabAction_Adjust,
++    kTabAction_Change,
++    kTabAction_View,
++    kTabAction_Save,
++} TabAction_t;
++
+ typedef struct TabItem {
+     OSD_Widget_t Widget;
+     lv_obj_t* DataObj;
++    TabAction_t Action;
+ } TabItem_t;
+ 
+ typedef struct TabCollection {
